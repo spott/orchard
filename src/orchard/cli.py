@@ -254,6 +254,7 @@ def cmd_secrets(mgr: Manager, args: argparse.Namespace) -> int:
             continue
         mgr._push_secrets(ws)
         mgr._push_deploy(ws)
+        mgr._push_secret_grants(ws, fresh=True)
         pushed.append(ws.name)
     _emit(args, {"refreshed": refreshed, "pushed": pushed}, f"pushed into {', '.join(pushed) or 'no workspace'}")
     return 0
@@ -267,7 +268,8 @@ def grants_help(cfg: Config | None, workspace: str = "NAME") -> str:
         return (f"grants (dev grant {workspace} <kind>:<value> [--for 2h]):\n"
                 "  github:<repo>      a repository\n"
                 "  ssh:<principal>    an ssh certificate principal\n"
-                "  k8s:<role>         a Kubernetes role\n")
+                "  k8s:<role>         a Kubernetes role\n"
+                "  secret:<name>      a bundle of credentials from the host's catalog\n")
     rows: list[tuple[str, str]] = []
     if cfg.github_enabled():
         perms = ", ".join(f"{k}={v}" for k, v in sorted(cfg.github_default_permissions.items())) or "the App's full set"
@@ -294,6 +296,16 @@ def grants_help(cfg: Config | None, workspace: str = "NAME") -> str:
             rows.append(("k8s:<role>", "no roles in this host's catalog"))
     else:
         rows.append(("k8s:<role>", "off on this host (no cluster configured)"))
+    for name in sorted(cfg.secret_grants):
+        spec = cfg.secret_grants[name]
+        carries = [*sorted(spec.get("env") or {}), *sorted(spec.get("files") or {})]
+        what = spec.get("description") or "a bundle of credentials"
+        where = f"{cfg.secret_grant_path(name)}/ ({', '.join(carries)})" if carries else cfg.secret_grant_path(name)
+        limit_h = int(spec.get("max_hours") or 0)
+        when = f"; needs --for, at most {limit_h}h" if limit_h else ""
+        rows.append((f"secret:{name}", f"{what}; lands in {where}{when}"))
+    if not cfg.secret_grants:
+        rows.append(("secret:<name>", "no secret grants in this host's catalog"))
     width = max(len(k) for k, _ in rows)
     lines = [f"grants (dev grant {workspace} <kind>:<value> [--for 2h]; dev revoke takes the same; dev grants {workspace} shows what it holds):"]
     lines += [f"  {k.ljust(width)}  {v}" for k, v in rows]
@@ -349,10 +361,10 @@ def build_parser(cfg: Config | None = None) -> argparse.ArgumentParser:
     u = add("update", cmd_update, "re-lock project flakes under ~/work to the image's nixpkgs")
     u.add_argument("names", nargs="*", help="workspaces (default: every running one)")
     add("proxy", cmd_proxy, "front-door path: ensure running, then relay stdio to its sshd").add_argument("host")
-    gr = add("grant", cmd_grant, "let a workspace reach something (github: a repository; ssh: a principal; k8s: a role); tokens follow on the next mint")
+    gr = add("grant", cmd_grant, "let a workspace reach something (github: a repository; ssh: a principal; k8s: a role; secret: a credential bundle); tokens follow on the next mint")
     gr.epilog, gr.formatter_class = grants_help(cfg), raw
     gr.add_argument("name")
-    gr.add_argument("value", help="github: owner/repo, or repo under the configured owner; ssh: a principal such as ro, printers, deploy; k8s: a role from the host's catalog. `ssh:printers` / `k8s:mcp` / `github:iac` name the kind in the value")
+    gr.add_argument("value", help="github: owner/repo, or repo under the configured owner; ssh: a principal such as ro, printers, deploy; k8s: a role from the host's catalog; secret: a bundle from the host's catalog. `ssh:printers` / `k8s:mcp` / `secret:ha` / `github:iac` name the kind in the value")
     gr.add_argument("--kind", default="github", choices=sorted(GRANT_KINDS))
     gr.add_argument("--for", dest="for_", metavar="DURATION", help="expire after 30m, 2h, 3d, or at an ISO timestamp")
     gr.add_argument("--permissions", help="narrow the token: contents=read,pull_requests=write,...")
@@ -367,8 +379,8 @@ def build_parser(cfg: Config | None = None) -> argparse.ArgumentParser:
     t.add_argument("role", nargs="?", help="k8s: which granted role (optional when the workspace has one)")
     t.add_argument("--exec", dest="exec_", action="store_true", help="k8s: print a kubectl ExecCredential")
     t.add_argument("--git", action="store_true", help="print it in git credential-helper form")
-    add("sweep", cmd_sweep, "re-mint narrower certificates and close lapsed deploy windows as grants expire (a timer)")
-    sc = add("secrets", cmd_secrets, "the secrets every workspace gets at start: refresh the cache, push, list")
+    add("sweep", cmd_sweep, "re-mint narrower certificates, close lapsed deploy windows and remove lapsed secret grants as grants expire (a timer)")
+    sc = add("secrets", cmd_secrets, "the secrets every workspace gets at start: refresh the cache, push (also re-reads secret grants), list")
     sc.add_argument("action", choices=["refresh", "push", "ls"])
     sc.add_argument("names", nargs="*", help="workspaces to push into (default: every running one)")
     return p

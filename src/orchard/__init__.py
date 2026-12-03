@@ -1,6 +1,6 @@
 """Orchard: per-workspace dev containers on Incus, behind one ssh front door."""
 
-__version__ = "0.8.4"
+__version__ = "0.9.0"
 
 
 class OrchardError(Exception):
