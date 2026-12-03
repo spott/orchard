@@ -29,13 +29,13 @@ from .config import Config
 from .github import GitHub
 from .incus import Incus, IncusError
 from .k8s import K8s
-from .secrets import ENV_FILE, Secrets
+from .secrets import ENV_FILE, FILE_NAME_RE, Secrets
 
 KEY = "user.orchard."
 WORK_DEVICE = "work"
 LOGINS_DEVICE = "logins"
 NIC_DEVICE = "eth0"
-GRANT_KINDS = {"github", "ssh", "k8s"}
+GRANT_KINDS = {"github", "ssh", "k8s", "secret"}
 # An ssh certificate principal (the role a grant conveys: ro, printers, deploy).
 PRINCIPAL_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 SSH_KEY_NAME = "id_ed25519"
@@ -165,6 +165,8 @@ class Workspace:
     deploy: str | None = None
     # Roles in the kubeconfig last pushed (`sweep` rewrites it on change).
     k8s_roles: str | None = None
+    # `secret:` bundles whose files are in place, comma-separated.
+    secret_grants: str | None = None
     # When `gc` first saw someone logged into this lookup-created workspace.
     # Login evidence lives in the instance's journal, which a rebase does not
     # carry over; this stamp is metadata, so it does.
@@ -258,6 +260,7 @@ def from_instance(inst: dict[str, Any]) -> Workspace:
         used=cfg.get(KEY + "used"),
         ssh_principals=cfg.get(KEY + "ssh-principals"),
         k8s_roles=cfg.get(KEY + "k8s-roles"),
+        secret_grants=cfg.get(KEY + "secret-grants"),
         deploy=cfg.get(KEY + "deploy"),
         instance=inst["name"],
         grants=parse_grants(cfg.get(KEY + "grants")),
@@ -955,6 +958,7 @@ class Manager:
         self._push_ssh_cert(ws)
         self._push_deploy(ws, fresh=True)
         self._push_kubeconfig(ws)
+        self._push_secret_grants(ws, fresh=True)
         if clone_repo:
             self._clone(ws, clone_repo)
         self._hook("on_create", ws)
@@ -978,6 +982,7 @@ class Manager:
         self._push_ssh_cert(ws)
         self._push_deploy(ws, fresh=True)
         self._push_kubeconfig(ws)
+        self._push_secret_grants(ws, fresh=True)
         return ws
 
     # -- grants and tokens ----------------------------------------------------
@@ -1009,6 +1014,21 @@ class Manager:
             if self.k8s is None:
                 raise OrchardError("k8s grants are not configured on this host (services.orchard.k8s)")
             self.k8s.role(value)  # must be in the catalog
+        elif kind == "secret":
+            value = value.strip()
+            spec = self.cfg.secret_grants.get(value)
+            if spec is None:
+                known = ", ".join(sorted(self.cfg.secret_grants)) or "none on this host"
+                raise OrchardError(f"no secret grant {value!r} (known: {known})")
+            limit_h = int(spec.get("max_hours") or 0)
+            if limit_h:
+                if not expires:
+                    raise OrchardError(f"secret:{value} needs --for (at most {limit_h}h)")
+                until = datetime.fromisoformat(expires)
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                if until - self.now() > timedelta(hours=limit_h):
+                    raise OrchardError(f"secret:{value} is at most {limit_h}h")
         return {
             "kind": kind, "value": value, "permissions": permissions or None, "expires": expires,
             "by": by, "at": self.now().isoformat(timespec="seconds"),
@@ -1080,6 +1100,9 @@ class Manager:
             if kind == "k8s":
                 self._push_kubeconfig(ws)
                 ws = self.require(name)
+            if kind == "secret":
+                self._push_secret_grants(ws)
+                ws = self.require(name)
             return ws
 
     def revoke(self, name: str, kind: str, value: str) -> Workspace:
@@ -1105,6 +1128,9 @@ class Manager:
                 if self.k8s is not None:
                     self.k8s.forget(name, value)
                 self._push_kubeconfig(ws)
+                ws = self.require(name)
+            if kind == "secret":
+                self._push_secret_grants(ws)
                 ws = self.require(name)
             return ws
 
@@ -1350,6 +1376,79 @@ class Manager:
         self.inc.config_set(ws.instance, {KEY + "deploy": grant.get("expires") or ""})
         self.log(f"{ws.name}: deploy window open until {grant.get('expires')} ({', '.join([*values, *files]) or 'token only'})")
 
+    # -- secret grants --------------------------------------------------------
+
+    def _secret_names(self, ws: Workspace) -> list[str]:
+        """Active `secret:` grants that the host's catalog still has."""
+        live = {g["value"] for g in active_grants(ws.grants, self.now()) if g.get("kind") == "secret"}
+        return sorted(live & set(self.cfg.secret_grants))
+
+    def _push_secret_grants(self, ws: Workspace, *, fresh: bool = False) -> None:
+        """Make <secrets_path>/secret/ hold exactly the bundles of the
+        workspace's active `secret:` grants. `fresh`: re-read and re-push
+        every one (a start, whose tmpfs is new, or `dev secrets push` after a
+        rotation). Never fails a start: a bundle that cannot be read or
+        pushed is logged, left absent and not recorded, so the next sweep
+        tries again."""
+        cfg = self.cfg
+        if not ws.running or (not cfg.secret_grants and ws.secret_grants is None):
+            return
+        want = self._secret_names(ws)
+        have = [n for n in (ws.secret_grants or "").split(",") if n]
+        for gone in sorted(set(have) - set(want)):
+            self.inc.exec(ws.instance, "rm", "-rf", cfg.secret_grant_path(gone), check=False)
+            self.log(f"{ws.name}: secret:{gone} removed")
+        placed = [] if fresh else [n for n in have if n in want]
+        todo = [n for n in want if fresh or n not in have]
+        if todo and not self._runtime_dir_ready(ws.instance):
+            self.log(f"warning: /run/user/{cfg.uid} never appeared in {ws.name}; secret grants not pushed")
+            todo = []
+        for n in todo:
+            try:
+                self._push_secret_grant(ws, n)
+                placed.append(n)
+                self.log(f"{ws.name}: secret:{n} in place at {cfg.secret_grant_path(n)}")
+            except (OSError, OrchardError) as e:
+                self.log(f"warning: secret:{n} not pushed into {ws.name}: {e}")
+                self.inc.exec(ws.instance, "rm", "-rf", cfg.secret_grant_path(n), check=False)
+        placed = sorted(set(placed))
+        if placed != have:
+            if placed:
+                self.inc.config_set(ws.instance, {KEY + "secret-grants": ",".join(placed)})
+            elif ws.secret_grants is not None:
+                self.inc.config_unset(ws.instance, KEY + "secret-grants")
+
+    def _push_secret_grant(self, ws: Workspace, name: str) -> None:
+        cfg = self.cfg
+        spec = cfg.secret_grants[name]
+        token_file = spec.get("token_file") or ""
+        env = spec.get("env") or {}
+        files = spec.get("files") or {}
+        for fname in files:
+            if not FILE_NAME_RE.fullmatch(fname) or fname == ENV_FILE:
+                raise OrchardError(f"secret:{name}: file name {fname!r} is not allowed")
+        # Read everything before pushing anything: no half-made bundle.
+        values = {k: self.secrets.read(v, token_file=token_file) if v.startswith("op://") else v for k, v in sorted(env.items())}
+        contents = {f: self.secrets.read(ref, token_file=token_file) for f, ref in sorted(files.items())}
+        dst = cfg.secret_grant_path(name)
+        tmp = tempfile.mkdtemp(prefix="orchard-secret-")
+        try:
+            out: dict[str, str] = {}
+            if values:
+                out[ENV_FILE] = f"# orchard: secret:{name}; removed when the grant goes\n" + "".join(
+                    f"{k}={shlex.quote(v)}\n" for k, v in values.items())
+            out.update(contents)
+            for fname, content in out.items():
+                src = os.path.join(tmp, fname)
+                fd = os.open(src, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(content)
+                self.inc.file_push(src, ws.instance, f"{dst}/{fname}", uid=cfg.uid, gid=cfg.gid, mode="0600")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.inc.exec(ws.instance, "chown", f"{cfg.uid}:{cfg.gid}", cfg.secrets_path(), cfg.secret_grants_path(), dst, check=False)
+        self.inc.exec(ws.instance, "chmod", "0700", cfg.secrets_path(), cfg.secret_grants_path(), dst, check=False)
+
     def sweep(self) -> list[str]:
         """Make every running workspace's certificate and deploy window match
         its grants as they are now: expired grants lose their principals (a
@@ -1377,6 +1476,10 @@ class Manager:
                 before = ws.deploy
                 self._push_deploy(ws)
                 if self.require(ws.name).deploy != before and ws.name not in touched:
+                    touched.append(ws.name)
+                before = ws.secret_grants
+                self._push_secret_grants(self.require(ws.name))
+                if self.require(ws.name).secret_grants != before and ws.name not in touched:
                     touched.append(ws.name)
         return touched
 

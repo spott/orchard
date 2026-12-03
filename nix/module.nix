@@ -54,6 +54,11 @@ let
     deploy_files = cfg.deploy.files;
     deploy_principal = cfg.deploy.principal;
     deploy_max_hours = cfg.deploy.maxHours;
+    secret_grants = lib.mapAttrs (_: g: {
+      inherit (g) description env files;
+      token_file = g.tokenFile;
+      max_hours = if g.maxHours == null then 0 else g.maxHours;
+    }) cfg.secretGrants;
     secrets_env = cfg.secrets.env;
     secrets_files = cfg.secrets.files;
     secrets_token_file = if cfg.secrets.tokenFile == null then "" else cfg.secrets.tokenFile;
@@ -319,6 +324,56 @@ in
       };
     };
 
+    secretGrants = lib.mkOption {
+      default = { };
+      description = ''
+        Credential bundles a workspace gets by grant: `dev grant NAME
+        secret:<bundle>` reads the bundle's `op://` references with
+        `tokenFile` and pushes them into /run/user/<uid>/orchard/secret/<bundle>/
+        (`env`, shell-quoted KEY=value lines, plus one file per `files`
+        entry, all 0600). Revoking the grant, or `dev sweep` after it expires,
+        removes the directory; `dev secrets push` re-reads it after a rotation.
+      '';
+      example = lib.literalExpression ''
+        {
+          ha = {
+            description = "Home Assistant: API token and root ssh to the add-on";
+            env = { HA_TOKEN = "op://homelab/ha token/password"; HA_URL = "http://ha.lan:8123"; };
+            files.ssh-key = "op://homelab/HA access/private key?ssh-format=openssh";
+            tokenFile = "/run/keys/orchard-deploy-token";
+          };
+        }
+      '';
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          description = lib.mkOption {
+            type = lib.types.str;
+            default = "";
+            description = "One line for `dev grants`: what the bundle lets a workspace do.";
+          };
+          env = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = "Variables for the bundle's `env` file: an `op://` reference, or a literal value (anything else).";
+          };
+          files = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+            description = "File name -> `op://` reference; each lands next to `env` (the name `env` is taken).";
+          };
+          tokenFile = lib.mkOption {
+            type = lib.types.str;
+            description = "File holding the 1Password service account token that reads the references. Readable by `user`; never pushed into a workspace.";
+          };
+          maxHours = lib.mkOption {
+            type = lib.types.nullOr lib.types.int;
+            default = null;
+            description = "null: the grant may stand. A number: the grant needs --for, at most this many hours.";
+          };
+        };
+      });
+    };
+
     secrets = {
       env = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
@@ -553,11 +608,11 @@ in
       };
     };
 
-    systemd.services.orchard-sweep = lib.mkIf (cfg.sshCA.enable || cfg.k8s.enable) {
-      description = "orchard: narrow certificates and kubeconfigs, close deploy windows as grants expire";
+    systemd.services.orchard-sweep = lib.mkIf (cfg.sshCA.enable || cfg.k8s.enable || cfg.secretGrants != { }) {
+      description = "orchard: narrow certificates and kubeconfigs, close deploy windows, remove lapsed secret grants";
       after = [ "incus.service" ];
       requires = [ "incus.service" ];
-      path = [ config.virtualisation.incus.package pkgs.openssh ] ++ lib.optional cfg.deploy.enable cfg.secrets.package;
+      path = [ config.virtualisation.incus.package pkgs.openssh ] ++ lib.optional (cfg.deploy.enable || cfg.secretGrants != { }) cfg.secrets.package;
       serviceConfig = {
         Type = "oneshot";
         User = cfg.user;
@@ -565,7 +620,7 @@ in
         ExecStart = "${cfg.package}/bin/dev sweep";
       };
     };
-    systemd.timers.orchard-sweep = lib.mkIf (cfg.sshCA.enable || cfg.k8s.enable) {
+    systemd.timers.orchard-sweep = lib.mkIf (cfg.sshCA.enable || cfg.k8s.enable || cfg.secretGrants != { }) {
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "3min";
