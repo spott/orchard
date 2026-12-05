@@ -6,6 +6,7 @@ import dataclasses
 import json
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
 from . import OrchardError
 
@@ -92,6 +93,15 @@ class Config:
     deploy_files: dict[str, str] = field(default_factory=dict)
     deploy_principal: str = "deploy"
     deploy_max_hours: int = 4
+    # Secret grants: `secret:<name>` hands a workspace a bundle of credentials
+    # for as long as it holds the grant. name -> {"description": a line for
+    # `dev grants`, "env": {VAR: op:// reference, or a literal value},
+    # "files": {file name: op:// reference}, "token_file": the 1Password
+    # service account token that reads the references, "max_hours": 0 lets
+    # the grant stand, otherwise it needs --for of at most that}. Pushed to
+    # <secrets_path>/secret/<name>/ (env + files, 0600) and removed when the
+    # grant goes (revoke, or `dev sweep` on expiry). Empty = no such grants.
+    secret_grants: dict[str, dict[str, Any]] = field(default_factory=dict)
     # The wake resolver (`orchard-dns`): a lookup of `<name>.<zone>` starts
     # a stopped workspace, or creates a missing one when dns_create is set.
     dns_listen: str = ""
@@ -182,6 +192,13 @@ class Config:
 
     def deploy_files_path(self) -> str:
         return f"{self.secrets_path()}/deploy"
+
+    def secret_grants_path(self) -> str:
+        return f"{self.secrets_path()}/secret"
+
+    def secret_grant_path(self, name: str) -> str:
+        """Where `secret:<name>` lands: its env file and its files."""
+        return f"{self.secret_grants_path()}/{name}"
 
     def ssh_cert_dir(self) -> str:
         """Where a workspace's ssh certificate lands: next to the secrets env."""

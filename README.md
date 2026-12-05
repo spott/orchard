@@ -211,6 +211,28 @@ re-mints a narrower certificate whenever a workspace's active principals
 change, so an expired `printers` grant stops working within minutes, not at
 the certificate's next re-mint.
 
+## Secret grants
+
+Some credentials are neither a token orchard can mint nor something every
+workspace should have: an API key for one appliance, an ssh key for a box
+that does not trust the CA. `services.orchard.secretGrants.<bundle>` names
+a few `op://` references (plus literal values such as a URL) and the
+1Password service account token that reads them; `dev grant NAME
+secret:<bundle>` reads them on the host and pushes them into the workspace:
+
+```
+dev grant iac secret:ha              # /run/user/<uid>/orchard/secret/ha/{env,ssh-key} appear
+dev revoke iac secret:ha             # the directory goes
+```
+
+`env` holds shell-quoted `KEY=value` lines; each `files` entry is a file next
+to it, all mode 0600. A bundle with `maxHours` needs `--for` like the deploy
+window, and `dev sweep` removes it when the grant lapses; without one the
+grant may stand. The bundle is re-read at every start (the tmpfs is new) and
+by `dev secrets push` (after a rotation); the service account token itself
+never enters the workspace. A bundle that cannot be read is logged and left
+out, and the next sweep tries again.
+
 ## Secrets at start
 
 `services.orchard.secrets.env` maps environment variables to `op://`
