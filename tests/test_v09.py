@@ -23,7 +23,7 @@ def sec_cfg(cfg, tmp_path):
     op.write_text(
         '#!/bin/sh\n'
         '[ "$OP_SERVICE_ACCOUNT_TOKEN" = TOKEN ] || { echo "wrong account" >&2; exit 1; }\n'
-        'case "$*" in *ha-token*) printf tok-secret ;; *ha-key*) printf "PRIVATE KEY\\n" ;; *) echo "no such item" >&2; exit 1 ;; esac\n'
+        'case "$*" in *ha-token*) printf tok-secret ;; *ha-key*) printf "PRIVATE KEY" ;; *) echo "no such item" >&2; exit 1 ;; esac\n'
     )
     op.chmod(op.stat().st_mode | stat.S_IEXEC)
     cfg.op = str(op)

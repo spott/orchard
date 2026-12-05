@@ -1429,7 +1429,9 @@ class Manager:
                 raise OrchardError(f"secret:{name}: file name {fname!r} is not allowed")
         # Read everything before pushing anything: no half-made bundle.
         values = {k: self.secrets.read(v, token_file=token_file) if v.startswith("op://") else v for k, v in sorted(env.items())}
-        contents = {f: self.secrets.read(ref, token_file=token_file) for f, ref in sorted(files.items())}
+        # `op read --no-newline` drops the final newline, and OpenSSH refuses
+        # a private key without one ("invalid format"); files end in one.
+        contents = {f: self.secrets.read(ref, token_file=token_file).rstrip("\n") + "\n" for f, ref in sorted(files.items())}
         dst = cfg.secret_grant_path(name)
         tmp = tempfile.mkdtemp(prefix="orchard-secret-")
         try:
