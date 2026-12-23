@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import subprocess
 from typing import Any
+from urllib.parse import quote
 
 from . import OrchardError
 
@@ -45,10 +46,19 @@ class Incus:
         return self.json("list")
 
     def instance(self, name: str) -> dict[str, Any] | None:
-        for inst in self.json("list", f"^{name}$"):
-            if inst["name"] == name:
-                return inst
-        return None
+        """One instance with its state, or None if there is none. Asks for
+        exactly that instance: `incus list ^name$` gathers the state of every
+        instance on the host first, so each lookup got slower with every
+        workspace and parked `-old-` copy, until a client's burst of DNS
+        queries took longer than unbound waits (1.9 s) and got no answer."""
+        path = f"/1.0/instances/{quote(name, safe='')}?recursion=1"
+        proc = self.run("query", path, check=False)
+        if proc.returncode == 0:
+            return json.loads(proc.stdout)
+        # Only a definite "not found" is absence: callers create what is absent.
+        if "instance not found" in proc.stderr.lower():
+            return None
+        raise IncusError([self.binary, "query", path], proc.returncode, proc.stderr)
 
     def init(self, image: str, name: str, profiles: list[str], config: dict[str, str]) -> None:
         args = ["init", image, name]
