@@ -82,12 +82,13 @@ What a workspace may reach is a list of **grants** on its manifest
 (`user.orchard.grants`, JSON: kind, value, optional permissions and expiry,
 who granted it and when). Grants are data, never derived from the name at
 request time: a workspace that renames itself to `iac` does not become iac.
-Forks inherit the parent's grants. Kinds: `github` (a repository) and `ssh` (a certificate principal, below).
+Forks inherit the parent's grants. Kinds: `github` (a repository, or `read-all`) and `ssh` (a certificate principal, below).
 
 ```
 dev grant blah.iac orchard                      # + spott/orchard (owner from config)
 dev grant blah.iac spott/mcps --for 2h          # expires on its own
 dev grant blah.iac iac --permissions contents=read
+dev grant lab.iac github:read-all               # every repository, read-only
 dev revoke blah.iac orchard                     # and revokes the workspace's live tokens
 dev ls                                          # GRANTS column
 ```
@@ -109,6 +110,13 @@ dev token github blah.iac           # operator, on the host
 dev token github                    # from inside: this workspace only
 dev token github --git              # git credential-helper output
 ```
+
+`github:read-all` covers every repository the App is installed on, including
+ones added later, and only ever reads (`github.readAllPermissions` names
+what). A token has one permission set for all its repositories, so a write
+grant beside it would make everything writable; therefore granting it drops
+the workspace's other github grants, and while it stands `dev grant` refuses
+to add one.
 
 The image's git credential helper and `gh` wrapper call the last form, so a
 grant made from the phone applies within the hour and a revoke at once.

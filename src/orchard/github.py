@@ -151,16 +151,22 @@ class GitHub:
             self.log(f"warning: {e}; using the cached repository list" if cached is not None else f"warning: {e}")
             return cached
 
-    def token(self, workspace: str, repos: list[str], permissions: dict[str, str] | None = None) -> dict[str, Any]:
+    def token(self, workspace: str, repos: list[str] | None, permissions: dict[str, str] | None = None) -> dict[str, Any]:
         """An installation token for `workspace` limited to `repos`
-        (`owner/repo`, all under the configured owner) and `permissions`
+        (`owner/repo`, all under the configured owner; None: every
+        repository the App is installed on) and `permissions`
         (default: everything the App was installed with). Cached per
         workspace and request shape until shortly before it expires."""
-        if not repos:
+        if repos is None:
+            # All repositories with no permissions named would be the App's
+            # full set everywhere. No caller wants that.
+            if not permissions:
+                raise GitHubError(f"{workspace}: a token for every repository must name its permissions")
+        elif not repos:
             raise GitHubError(f"{workspace} has no repository grants")
         owner = self.cfg.github_owner.lower()
-        short: list[str] = []
-        for full in sorted(set(repos)):
+        short: list[str] | None = None if repos is None else []
+        for full in sorted(set(repos or [])):
             o, _, r = full.partition("/")
             if o.lower() != owner or not r:
                 raise GitHubError(f"{full!r}: only repositories under {self.cfg.github_owner!r} can be minted for")

@@ -13,6 +13,12 @@ from . import OrchardError
 DEFAULT_PATH = "/etc/orchard/config.json"
 # Repository permissions for grants that name none: enough to push, open
 # pull requests and edit workflows; nothing administrative.
+# The one github grant that is not a repository: every repository the App is
+# installed on, always read-only. Never merged with other github grants: a
+# token has a single permission set, so one write grant beside it would make
+# every repository writable.
+READ_ALL = "read-all"
+READ_ALL_PERMISSIONS = ["contents", "metadata", "pull_requests"]
 DEFAULT_PERMISSIONS = {"contents": "write", "pull_requests": "write", "workflows": "write", "metadata": "read"}
 
 ENV_VAR = "ORCHARD_CONFIG"
@@ -126,6 +132,9 @@ class Config:
     # What a grant means when it names no permissions (a `name.repo`
     # create, a bare `dev grant`). Empty = the App's full set.
     github_default_permissions: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_PERMISSIONS))
+    # What `github:read-all` may read. Names only: the level is always
+    # `read`. The App must hold each of them, or the mint fails.
+    github_read_all_permissions: list[str] = field(default_factory=lambda: list(READ_ALL_PERMISSIONS))
     openssl: str = "openssl"
     # Secrets pushed into every workspace's tmpfs at start: environment
     # variable -> `op://` reference, read with the 1Password service account

@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
 from . import OrchardError, locks, names
-from .config import Config
+from .config import READ_ALL, Config
 from .github import GitHub
 from .incus import Incus, IncusError
 from .k8s import K8s
@@ -188,8 +188,12 @@ class Workspace:
         return dataclasses.asdict(self)
 
     def repos(self, now: datetime | None = None) -> list[str]:
-        """`owner/repo` of every unexpired github grant."""
-        return [g["value"] for g in active_grants(self.grants, now) if g.get("kind") == "github"]
+        """`owner/repo` of every unexpired github grant that names one."""
+        return [g["value"] for g in active_grants(self.grants, now) if g.get("kind") == "github" and g["value"] != READ_ALL]
+
+
+def _holds_read_all(grants: list[dict[str, Any]], now: datetime) -> bool:
+    return any((g.get("kind"), g.get("value")) == ("github", READ_ALL) for g in active_grants(grants, now))
 
 
 def parse_grants(raw: str | None) -> list[dict[str, Any]]:
@@ -993,7 +997,9 @@ class Manager:
         if kind not in GRANT_KINDS:
             raise OrchardError(f"unknown grant kind {kind!r} (one of: {', '.join(sorted(GRANT_KINDS))})")
         if kind == "github":
-            value = self._full_repo(value)
+            value = self._github_value(value)
+            if value == READ_ALL and permissions:
+                raise OrchardError(f"github:{READ_ALL} is always read-only; it takes no --permissions")
         elif kind == "ssh":
             value = value.strip()
             if not PRINCIPAL_RE.fullmatch(value):
@@ -1033,6 +1039,10 @@ class Manager:
             "kind": kind, "value": value, "permissions": permissions or None, "expires": expires,
             "by": by, "at": self.now().isoformat(timespec="seconds"),
         }
+
+    def _github_value(self, value: str) -> str:
+        """What a github grant stores: `read-all`, or `owner/repo`."""
+        return READ_ALL if value.strip() == READ_ALL else self._full_repo(value)
 
     def _full_repo(self, value: str) -> str:
         """`repo` -> `<owner>/repo` with the configured owner; `owner/repo` as is."""
@@ -1080,13 +1090,24 @@ class Manager:
         self, name: str, kind: str, value: str, *, permissions: dict[str, str] | None = None,
         expires: str | None = None, by: str = "operator",
     ) -> Workspace:
-        """Add (or replace) a grant. Takes effect on the next token mint."""
+        """Add (or replace) a grant. Takes effect on the next token mint.
+        `github:read-all` takes the place of every other github grant, and
+        while it stands no other is accepted."""
         with locks.held(self.cfg.lock_dir, name):
             ws = self.require(name)
             new = self._grant(kind, value, by=by, permissions=permissions, expires=expires)
-            if kind == "github" and not self._repo_reachable(new["value"]):
-                raise OrchardError(f"no such repository {new['value']} (the GitHub App cannot reach it)")
             kept = [g for g in ws.grants if (g.get("kind"), g.get("value")) != (new["kind"], new["value"])]
+            if kind == "github" and new["value"] == READ_ALL:
+                kept = [g for g in kept if g.get("kind") != "github"]
+            elif kind == "github":
+                if not self._repo_reachable(new["value"]):
+                    raise OrchardError(f"no such repository {new['value']} (the GitHub App cannot reach it)")
+                if _holds_read_all(kept, self.now()):
+                    raise OrchardError(
+                        f"{name} holds github:{READ_ALL}, which cannot be combined with another github grant "
+                        f"(one token, one permission set); `dev revoke {name} github:{READ_ALL}` first"
+                    )
+                kept = [g for g in kept if (g.get("kind"), g.get("value")) != ("github", READ_ALL)]  # an expired one
             self.log(f"granting {name} {kind} {new['value']}" + (f" until {expires}" if expires else ""))
             ws = self._set_grants(ws, kept + [new])
             if kind == "github":
@@ -1110,7 +1131,7 @@ class Manager:
         with locks.held(self.cfg.lock_dir, name):
             ws = self.require(name)
             if kind == "github":
-                value = self._full_repo(value)
+                value = self._github_value(value)
             kept = [g for g in ws.grants if (g.get("kind"), g.get("value")) != (kind, value)]
             if len(kept) == len(ws.grants):
                 raise OrchardError(f"{name} has no {kind} grant for {value!r}")
@@ -1153,6 +1174,10 @@ class Manager:
         grants = [g for g in active_grants(ws.grants, self.now()) if g.get("kind") == "github"]
         if not grants:
             raise OrchardError(f"{name} has no active github grants")
+        if _holds_read_all(grants, self.now()):
+            # Whatever else is recorded: read-only, everywhere.
+            tok = self.github.token(name, None, {p: "read" for p in self.cfg.github_read_all_permissions})
+            return {**tok, "workspace": name}
         repos = sorted({g["value"] for g in grants})
         # A token has one permission set for all its repositories: the union
         # over the grants (write beats read). A grant that names none means

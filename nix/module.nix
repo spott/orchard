@@ -40,6 +40,7 @@ let
     github_owner = cfg.github.owner;
     github_api = cfg.github.apiUrl;
     github_default_permissions = cfg.github.defaultPermissions;
+    github_read_all_permissions = cfg.github.readAllPermissions;
     openssl = "${pkgs.openssl}/bin/openssl";
     ssh_ca_key_file = if cfg.sshCA.enable then cfg.sshCA.privateKeyFile else "";
     ssh_cert_minutes = cfg.sshCA.certificateMinutes;
@@ -198,6 +199,16 @@ in
           What a grant means when it names no permissions (`name.repo`
           creates, `dev grant` without --permissions). A token carries the
           union over the workspace's grants. `{ }` = the App's full set.
+        '';
+      };
+      readAllPermissions = lib.mkOption {
+        type = lib.types.nonEmptyListOf lib.types.str;
+        default = [ "contents" "metadata" "pull_requests" ];
+        example = [ "contents" "metadata" "pull_requests" "issues" "actions" ];
+        description = ''
+          What `github:read-all` may read, in every repository the App is
+          installed on. Names only: the level is always `read`. The App
+          must hold each one, or GitHub refuses the token.
         '';
       };
     };
