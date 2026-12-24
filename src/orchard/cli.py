@@ -12,7 +12,7 @@ from typing import Any
 
 from datetime import timedelta
 
-from . import OrchardError, __version__
+from . import OrchardError, __version__, agents
 from .config import READ_ALL, Config
 from .incus import Incus
 from .workspace import Manager, Workspace, active_grants, GRANT_KINDS
@@ -88,7 +88,7 @@ def cmd_rm(mgr: Manager, args: argparse.Namespace) -> int:
 
 
 def cmd_gc(mgr: Manager, args: argparse.Namespace) -> int:
-    reaped = mgr.gc(dry_run=args.dry_run)
+    reaped = mgr.gc(dry_run=args.dry_run) + agents.Agents(mgr).gc(dry_run=args.dry_run)
     verb = "would delete" if args.dry_run else "deleted"
     _emit(args, {"deleted": reaped, "dry_run": args.dry_run}, "\n".join(f"{verb} {v}" for v in reaped))
     return 0
@@ -128,6 +128,146 @@ def cmd_proxy(mgr: Manager, args: argparse.Namespace) -> int:
     from .front_door import proxy
 
     return proxy(args.host, mgr.cfg)
+
+
+def _detached(mgr: Manager) -> Any:
+    """Run a job after this process, and the ssh session it belongs to, are gone."""
+    def spawn(job: Any) -> None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if detach():
+            return
+        status = 0
+        try:
+            mgr.log = lambda m: syslog.syslog(m)
+            job()
+        except BaseException as e:
+            syslog.syslog(f"agent: worker failed: {e!r}")
+            status = 1
+        finally:
+            os._exit(status)  # never back into the caller's code
+    return spawn
+
+
+def _prompt(args: argparse.Namespace) -> str:
+    return args.prompt if args.prompt is not None else sys.stdin.read()
+
+
+def cmd_agent(mgr: Manager, args: argparse.Namespace) -> int:
+    by = getattr(args, "by", agents.OPERATOR)
+    syslog.openlog("orchard")
+    say = mgr.log
+
+    def log(m: str) -> None:
+        # Who prompted what must be on record, whoever asked.
+        syslog.syslog(m)
+        if by == agents.OPERATOR:
+            say(m)
+
+    mgr.log = log
+    a = agents.Agents(mgr, by=by, spawn=_detached(mgr))
+    try:
+        _emit(args, *args.agent_fn(a, args))
+    except OrchardError as e:
+        if not args.json:
+            raise
+        print(json.dumps(agents.error_dict(e)))
+        return 1
+    return 0
+
+
+def _agent_ls(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    data = a.overview(args.name)
+    out = []
+    for ws in data["workspaces"]:
+        if ws.get("error"):
+            out.append(f"{ws['name']}: {ws['error']['message']}")
+        for s in ws["sessions"]:
+            doing = s.get("activity") or (s.get("recap") or {}).get("text") or (s.get("recent_prompts") or [{}])[-1].get("text") or s.get("title") or ""
+            out.append(f"{s['session']:<28} {s['agent']:<7} {s['state']:<8} {s.get('branch') or '-':<28} {' '.join(doing.split())[:110]}")
+    for r in data["launches"] + data["tasks"]:
+        why = f"  {r['error']['message']}" if r.get("error") else ""
+        out.append(f"{r['id']:<28} {r['agent']:<7} {r['state']:<8} {r['workspace']:<28} {' '.join(r['prompt'].split())[:80]}{why}")
+    return data, "\n".join(out)
+
+
+def _agent_launch(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.launch(args.name, _prompt(args), agent=args.agent, worktree=args.worktree, label=args.label, base=args.base, repo=args.repo)
+    kind = "new" if d["new_workspace"] else "existing"
+    return d, f"{d['id']} {d['state']} in {kind} workspace {d['workspace']}{' (already asked for)' if d['repeated'] else ''}"
+
+
+def _agent_read(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.read(args.session, args.lines)
+    return d, d["text"]
+
+
+def _agent_send(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    return a.send(args.session, _prompt(args)), f"sent to {args.session}"
+
+
+def _agent_interrupt(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.interrupt(args.session)
+    return d, json.dumps(d["result"])
+
+
+def _task_text(d: dict[str, Any]) -> str:
+    if d["state"] == "done":
+        extra = [f"note: {n}" for n in d.get("notes") or []] + [f"refused: {r}" for r in d.get("refused") or []]
+        return "\n".join([d["answer"], *extra])
+    return f"{d['id']} {d['state']}" + (f": {d['error']['message']}" if d.get("error") else "")
+
+
+def _task_run(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.task_run(args.name, _prompt(args), agent=args.agent, repo=args.repo, wait=args.wait)
+    return d, _task_text(d)
+
+
+def _task_result(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.task_result(args.id, args.wait)
+    return d, _task_text(d)
+
+
+def _task_cancel(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.task_cancel(args.id)
+    return d, _task_text(d)
+
+
+def _agent_parser(ag: argparse.ArgumentParser, common: argparse.ArgumentParser) -> None:
+    sub = ag.add_subparsers(dest="agent_cmd", required=True, metavar="ACTION")
+
+    def add(to: Any, name: str, fn: Any, help: str, prompt: bool = False) -> argparse.ArgumentParser:
+        sp = to.add_parser(name, help=help, parents=[common])
+        sp.set_defaults(agent_fn=fn)
+        if prompt:
+            sp.add_argument("--prompt", help="the text (default: read from stdin)")
+        return sp
+
+    def agent_and_repo(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--agent", default="claude", choices=agents.AGENTS)
+        sp.add_argument("--repo", help="checkout under ~/work, when the workspace has several")
+
+    add(sub, "ls", _agent_ls, "every agent and what it is doing").add_argument("name", nargs="?", help="one workspace")
+    la = add(sub, "launch", _agent_launch, "start an interactive agent with a prompt, in its own git worktree", prompt=True)
+    la.add_argument("name", help="workspace; created if there is none of that name")
+    agent_and_repo(la)
+    la.add_argument("--worktree", default="new", help="new (default), main (the main checkout), or the name of an existing one")
+    la.add_argument("--name", dest="label", help="name for the new worktree and its branch agent/<name>")
+    la.add_argument("--base", help="branch on GitHub to start from (default: the repository's default branch)")
+    rd = add(sub, "read", _agent_read, "a session's screen")
+    rd.add_argument("session", help="<workspace>/<terminal>, as `dev agent ls` prints it")
+    rd.add_argument("--lines", type=int, default=0, help="lines of history above the screen")
+    add(sub, "send", _agent_send, "type a prompt into a session", prompt=True).add_argument("session")
+    add(sub, "interrupt", _agent_interrupt, "press a session's stop key").add_argument("session")
+    tk = sub.add_parser("task", help="ask one question, get one answer, no session").add_subparsers(dest="task_cmd", required=True, metavar="ACTION")
+    tr = add(tk, "run", _task_run, "ask an existing workspace", prompt=True)
+    tr.add_argument("name", nargs="?", help="workspace (default: the host's default one)")
+    agent_and_repo(tr)
+    tr.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="wait this long for the answer")
+    ts = add(tk, "result", _task_result, "the answer, if there is one yet")
+    ts.add_argument("id")
+    ts.add_argument("--wait", type=float, default=0, metavar="SECONDS")
+    add(tk, "cancel", _task_cancel, "stop a task").add_argument("id")
 
 
 def _expiry(mgr: Manager, spec: str | None) -> str | None:
@@ -382,6 +522,7 @@ def build_parser(cfg: Config | None = None) -> argparse.ArgumentParser:
     t.add_argument("--exec", dest="exec_", action="store_true", help="k8s: print a kubectl ExecCredential")
     t.add_argument("--git", action="store_true", help="print it in git credential-helper form")
     add("sweep", cmd_sweep, "re-mint narrower certificates, close lapsed deploy windows and remove lapsed secret grants as grants expire (a timer)")
+    _agent_parser(add("agent", cmd_agent, "coding agents: list, launch, read, prompt, interrupt; one-shot tasks"), common)
     sc = add("secrets", cmd_secrets, "the secrets every workspace gets at start: refresh the cache, push (also re-reads secret grants), list")
     sc.add_argument("action", choices=["refresh", "push", "ls"])
     sc.add_argument("names", nargs="*", help="workspaces to push into (default: every running one)")
@@ -450,7 +591,7 @@ def detach() -> bool:
     return False
 
 
-def main(argv: list[str] | None = None, self_name: str | None = None) -> int:
+def main(argv: list[str] | None = None, self_name: str | None = None, gateway: bool = False) -> int:
     try:
         help_cfg: Config | None = Config.load()
     except OrchardError:
@@ -460,6 +601,12 @@ def main(argv: list[str] | None = None, self_name: str | None = None) -> int:
         if self_name is not None:
             argv = self_argv(list(argv or []), self_name)
         args = parser.parse_args(argv)
+        if gateway:
+            # Decided on the parsed verb, so no spelling of the command line
+            # gets around it.
+            if args.cmd != "agent":
+                raise SelfRefused(f"{args.cmd!r} is not available to a gateway key (only: agent)")
+            args.by = agents.GATEWAY
     except SystemExit as e:
         return int(e.code or 0)
     except OrchardError as e:

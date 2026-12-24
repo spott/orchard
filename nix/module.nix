@@ -20,6 +20,11 @@ let
       on_create = cfg.hooks.onCreate;
     };
     operator_keys = cfg.authorizedKeys;
+    gateway_keys = cfg.gatewayKeys;
+    agents_default_workspace = if cfg.agents.defaultWorkspace == null then "" else cfg.agents.defaultWorkspace;
+    agents_task_minutes = cfg.agents.taskMinutes;
+    agents_gateway_limit = cfg.agents.gatewayLimit;
+    agents_keep_days = cfg.agents.keepDays;
     address_start = if cfg.addresses == null then "" else cfg.addresses.start;
     address_end = if cfg.addresses == null then "" else cfg.addresses.end;
     self_host = if cfg.self.enable then cfg.self.host else "";
@@ -94,6 +99,48 @@ in
         `self.enable`) is refused, as is a session sshd exposes no auth info
         for: the front door never falls back to operator access.
       '';
+    };
+
+    gatewayKeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        Public keys that may run `dev agent …` and nothing else: no grants, no
+        tokens, no proxying, no removing. For a service that puts the agents
+        behind another interface, such as an MCP server. Through a prompt
+        such a key can still use whatever the prompted workspace may reach.
+      '';
+    };
+
+    agents = {
+      defaultWorkspace = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "lab.iac";
+        description = ''
+          The workspace a one-shot task (`dev agent task run`) uses when it
+          names none. Its checkout is updated before each task. It has to
+          exist; orchard does not create it.
+        '';
+      };
+      taskMinutes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 30;
+        description = "How long a one-shot task may take before it is stopped.";
+      };
+      gatewayLimit = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 5;
+        description = ''
+          How many agents and tasks started with a gateway key may be at work
+          at once; agents waiting for a prompt do not count. 0 = no limit.
+        '';
+      };
+      keepDays = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 7;
+        description = "How long task answers and launch records are kept.";
+      };
     };
 
     extraGroups = lib.mkOption {
@@ -514,6 +561,10 @@ in
         message = "services.orchard.wake needs services.orchard.addresses (a stopped workspace must have an address to answer with)";
       }
       {
+        assertion = cfg.gatewayKeys == [ ] || cfg.self.enable;
+        message = "services.orchard.gatewayKeys needs services.orchard.self.enable (ExposeAuthInfo tells the keys apart)";
+      }
+      {
         assertion = cfg.secrets.env == { } || cfg.secrets.tokenFile != null;
         message = "services.orchard.secrets.env needs services.orchard.secrets.tokenFile";
       }
@@ -528,7 +579,7 @@ in
       createHome = true;
       shell = pkgs.bash;
       extraGroups = [ "incus-admin" ] ++ cfg.extraGroups;
-      openssh.authorizedKeys.keys = cfg.authorizedKeys;
+      openssh.authorizedKeys.keys = cfg.authorizedKeys ++ map (k: "restrict ${k}") cfg.gatewayKeys;
     };
 
     environment.etc."orchard/config.json".source = configFile;
@@ -554,6 +605,7 @@ in
       "d /run/orchard/secrets 2770 ${cfg.user} incus-admin -"
       "d /var/lib/orchard 2770 ${cfg.user} incus-admin -"
       "d /var/lib/orchard/github 2770 ${cfg.user} incus-admin -"
+      "d /var/lib/orchard/agents 2770 ${cfg.user} incus-admin -"
     ];
 
     # Match blocks must come after every global directive; NixOS appends

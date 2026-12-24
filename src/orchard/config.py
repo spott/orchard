@@ -52,6 +52,15 @@ class Config:
     # Public keys the front door treats as the operator. Anything else that
     # authenticates is a workspace's self-service key or is refused.
     operator_keys: list[str] = field(default_factory=list)
+    # Public keys that may run `dev agent` and nothing else (an MCP server).
+    gateway_keys: list[str] = field(default_factory=list)
+    # `dev agent`: where a one-shot task runs when it names no workspace
+    # (empty: it must), how long one may take, how many agents a gateway key
+    # may have at work at once (0: any number), and how long answers are kept.
+    agents_default_workspace: str = ""
+    agents_task_minutes: int = 30
+    agents_gateway_limit: int = 5
+    agents_keep_days: int = 7
     # Static addresses: every workspace gets a DHCP reservation from this
     # inclusive range (its `ipv4.address` on eth0), so its name has an answer
     # while it is stopped. Empty = dynamic leases only.
