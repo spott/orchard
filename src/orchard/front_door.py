@@ -5,7 +5,8 @@
 
 Who is talking is decided by the key sshd says authenticated the session
 (ExposeAuthInfo): a configured operator key gets everything; a workspace's
-self-service key gets `dev` on that workspace only; anything else, including a
+self-service key gets `dev` on that workspace only; a configured gateway key
+gets `dev agent` and nothing else; anything else, including a
 session sshd gave no auth info for, is refused. "Cannot tell who this is" is
 never "operator". Nothing but the ssh transport ever goes to stdout."""
 
@@ -45,6 +46,7 @@ def proxy(host: str, cfg: Config | None = None) -> int:
 
 OPERATOR = "operator"
 WORKSPACE = "workspace"
+GATEWAY = "gateway"
 DENIED = "denied"
 
 
@@ -66,7 +68,7 @@ def authenticated_keys(auth_file: str | None = None) -> list[str] | None:
 def identify(
     auth_file: str | None = None, cfg: Config | None = None, mgr: Manager | None = None
 ) -> tuple[str, str | None]:
-    """(OPERATOR, None), (WORKSPACE, name) or (DENIED, reason).
+    """(OPERATOR, None), (GATEWAY, None), (WORKSPACE, name) or (DENIED, reason).
 
     Operator keys are checked first and need no Incus, so an operator can still
     get in to fix a broken host. Everything that is not positively recognised
@@ -79,7 +81,13 @@ def identify(
     if not keys:
         return DENIED, "no public key authenticated this session"
     cfg = cfg or Config.load()
-    operators = {" ".join(k.split()[:2]) for k in cfg.operator_keys if len(k.split()) >= 2}
+    operators, gateways = (
+        {" ".join(k.split()[:2]) for k in configured if len(k.split()) >= 2}
+        for configured in (cfg.operator_keys, cfg.gateway_keys)
+    )
+    # A key listed as both is the lesser one.
+    if any(key in gateways for key in keys):
+        return GATEWAY, None
     if any(key in operators for key in keys):
         return OPERATOR, None
     if mgr is None:
@@ -98,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
         if kind == DENIED:
             print(f"orchard: access denied: {who}", file=sys.stderr)
             return 1
+        if kind == GATEWAY:
+            if args and args[0] == "dev":
+                return cli.main(args[1:], gateway=True)
+            print("usage (gateway key): dev agent <args...>", file=sys.stderr)
+            return 2
         if kind == WORKSPACE:
             if args and args[0] == "dev":
                 return cli.main(args[1:], self_name=who)

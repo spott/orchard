@@ -76,6 +76,49 @@ Orchard is a small Python package (standard library only) plus a NixOS module:
   never deleted; a failed `fork` drops its copy; a failed `rebase` puts the
   old instance back.
 
+## Agents
+
+`dev agent` looks after the coding agents (`claude`, `codex`, `pi`) running in
+the workspaces. The prompt is read from stdin, so its length and quoting do
+not matter; `--json` answers carry `"schema": 1`, errors a `code`.
+
+```
+dev agent ls                                    # every agent and what it is doing
+echo "fix the search timeout" | dev agent launch search.bkmk
+dev agent read search.bkmk/t1 --lines 200       # its screen
+echo "also add a test" | dev agent send search.bkmk/t1
+dev agent interrupt search.bkmk/t1
+echo "is anything failing in the cluster?" | dev agent task run --wait 60
+```
+
+- **`launch WORKSPACE`** creates the workspace if there is none of that name
+  and answers at once; the rest happens in the background and shows in `ls`.
+  The agent gets its own **git worktree**, `~/work/.worktrees/<repo>/<name>` on
+  branch `agent/<name>`, made from the default branch on GitHub.
+  `--worktree main` uses the main checkout, `--worktree NAME` an existing
+  worktree, `--base BRANCH` another starting point. The same request within
+  ten minutes returns the first launch.
+- **`ls`** gives evidence, not a verdict, because session titles go stale:
+  the agent's state and current step, Claude Code's latest recap, the last
+  three prompts, branch, pull request, original prompt.
+- **`task run [WORKSPACE]`** asks one question without a session, in an
+  existing workspace (default: `agents.defaultWorkspace`). `task result ID`
+  fetches a later answer. Nobody can approve anything for it, so what would
+  need approval is refused and listed.
+- **`dev gc`** removes a worktree once nothing runs in it, nothing in it is
+  uncommitted and all its commits are on GitHub. Everything else stays.
+
+Sessions run under [herdr-core](https://herdr.dev) (`hc`) inside the
+workspace; the image needs `hc`, `python3` and `git`. An agent started outside
+it, in a plain ssh session, is not seen.
+
+`gatewayKeys` are ssh keys that may run `dev agent` and nothing else, for a
+service such as an MCP server; at most `agents.gatewayLimit` of its agents
+work at once. Such a key cannot grant anything, but a prompt acts with
+whatever the prompted workspace holds, including an open deploy window.
+Launches, prompts, interrupts and tasks are logged to syslog with their target,
+without the text.
+
 ## Grants and GitHub tokens
 
 What a workspace may reach is a list of **grants** on its manifest

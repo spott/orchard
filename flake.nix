@@ -12,11 +12,11 @@
       packages = forAll (pkgs: rec {
         orchard = pkgs.python3Packages.buildPythonApplication {
           pname = "orchard";
-          version = "0.10.0";
+          version = "0.11.0";
           pyproject = true;
           src = ./.;
           build-system = [ pkgs.python3Packages.setuptools ];
-          nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook ];
+          nativeCheckInputs = [ pkgs.python3Packages.pytestCheckHook pkgs.gitMinimal ];
           meta = {
             description = "Per-workspace dev containers on Incus, behind one ssh front door";
             homepage = "https://github.com/spott/orchard";

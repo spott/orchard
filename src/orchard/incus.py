@@ -20,19 +20,28 @@ class IncusError(OrchardError):
         super().__init__(f"{' '.join(argv)} failed ({returncode}): {self.stderr}")
 
 
+class IncusTimeout(IncusError):
+    def __init__(self, argv: list[str], seconds: float) -> None:
+        super().__init__(argv, 124, f"no answer in {seconds:g} s")
+
+
 class Incus:
     def __init__(self, binary: str = "incus") -> None:
         self.binary = binary
 
     # -- plumbing -----------------------------------------------------------
 
-    def run(self, *args: str, input: str | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, input: str | None = None, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
         argv = [self.binary, *args]
         # Never inherit stdin: several incus subcommands (init, storage volume
         # create, ...) read a YAML config from stdin when it is not a terminal
         # and block until EOF. In the front door stdin is the ssh transport.
         stdin = None if input is not None else subprocess.DEVNULL
-        proc = subprocess.run(argv, capture_output=True, text=True, input=input, stdin=stdin)
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, input=input, stdin=stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # Only the message names the command's head: the rest may be a whole script.
+            raise IncusTimeout(argv[:3], timeout or 0) from None
         if check and proc.returncode != 0:
             raise IncusError(argv, proc.returncode, proc.stderr)
         return proc
@@ -113,6 +122,8 @@ class Incus:
         user: int | None = None,
         group: int | None = None,
         env: dict[str, str] | None = None,
+        input: str | None = None,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         args = ["exec", name]
         if user is not None:
@@ -121,7 +132,7 @@ class Incus:
             args += ["--group", str(group)]
         for k, v in (env or {}).items():
             args += ["--env", f"{k}={v}"]
-        return self.run(*args, "--", *cmd, check=check)
+        return self.run(*args, "--", *cmd, check=check, input=input, timeout=timeout)
 
     def file_pull(self, name: str, src: str, dst: str, check: bool = True) -> bool:
         """Works on stopped instances too. False when the file is missing (check=False)."""

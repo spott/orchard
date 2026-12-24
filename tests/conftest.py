@@ -143,7 +143,7 @@ class FakeIncus(Incus):
         self.calls.append(("device_remove", name, device))
         del self.inst[name]["devices"][device]
 
-    def exec(self, name, *cmd, check=True, user=None, group=None, env=None):
+    def exec(self, name, *cmd, check=True, user=None, group=None, env=None, input=None, timeout=None):
         import subprocess
         self.calls.append(("exec", name, cmd))
         self.execs.append((name, cmd, user, group, env))
@@ -235,7 +235,7 @@ def inc() -> FakeIncus:
 
 @pytest.fixture
 def cfg(tmp_path) -> Config:
-    return Config(lock_dir=str(tmp_path / "locks"), ssh_wait_seconds=5)
+    return Config(lock_dir=str(tmp_path / "locks"), state_dir=str(tmp_path / "state"), ssh_wait_seconds=5)
 
 
 @pytest.fixture
