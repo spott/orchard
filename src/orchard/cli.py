@@ -13,7 +13,7 @@ from typing import Any
 from datetime import timedelta
 
 from . import OrchardError, __version__
-from .config import Config
+from .config import READ_ALL, Config
 from .incus import Incus
 from .workspace import Manager, Workspace, active_grants, GRANT_KINDS
 
@@ -29,7 +29,7 @@ def _grants_cell(ws: Workspace) -> str:
     cells = []
     for g in ws.grants:
         live = g in active_grants(ws.grants)
-        label = g["value"] if g.get("kind") == "github" else f"{g.get('kind')}:{g['value']}"
+        label = g["value"] if g.get("kind") == "github" and g["value"] != READ_ALL else f"{g.get('kind')}:{g['value']}"
         cells.append(f"{label}{'' if live else ' (expired)'}")
     return ",".join(cells) or "-"
 
@@ -267,6 +267,7 @@ def grants_help(cfg: Config | None, workspace: str = "NAME") -> str:
     if cfg is None:
         return (f"grants (dev grant {workspace} <kind>:<value> [--for 2h]):\n"
                 "  github:<repo>      a repository\n"
+                f"  github:{READ_ALL}    every repository, read-only\n"
                 "  ssh:<principal>    an ssh certificate principal\n"
                 "  k8s:<role>         a Kubernetes role\n"
                 "  secret:<name>      a bundle of credentials from the host's catalog\n")
@@ -274,6 +275,7 @@ def grants_help(cfg: Config | None, workspace: str = "NAME") -> str:
     if cfg.github_enabled():
         perms = ", ".join(f"{k}={v}" for k, v in sorted(cfg.github_default_permissions.items())) or "the App's full set"
         rows.append(("github:<repo>", f"a repository under {cfg.github_owner} (or owner/repo): {perms}; --permissions narrows it"))
+        rows.append((f"github:{READ_ALL}", f"every repository the GitHub App is installed on, read-only ({', '.join(cfg.github_read_all_permissions)}); replaces the workspace's other github grants"))
     else:
         rows.append(("github:<repo>", "off on this host (no GitHub App configured)"))
     if cfg.ssh_ca_enabled():
@@ -364,7 +366,7 @@ def build_parser(cfg: Config | None = None) -> argparse.ArgumentParser:
     gr = add("grant", cmd_grant, "let a workspace reach something (github: a repository; ssh: a principal; k8s: a role; secret: a credential bundle); tokens follow on the next mint")
     gr.epilog, gr.formatter_class = grants_help(cfg), raw
     gr.add_argument("name")
-    gr.add_argument("value", help="github: owner/repo, or repo under the configured owner; ssh: a principal such as ro, printers, deploy; k8s: a role from the host's catalog; secret: a bundle from the host's catalog. `ssh:printers` / `k8s:mcp` / `secret:ha` / `github:iac` name the kind in the value")
+    gr.add_argument("value", help="github: owner/repo, or repo under the configured owner, or read-all; ssh: a principal such as ro, printers, deploy; k8s: a role from the host's catalog; secret: a bundle from the host's catalog. `ssh:printers` / `k8s:mcp` / `secret:ha` / `github:iac` name the kind in the value")
     gr.add_argument("--kind", default="github", choices=sorted(GRANT_KINDS))
     gr.add_argument("--for", dest="for_", metavar="DURATION", help="expire after 30m, 2h, 3d, or at an ISO timestamp")
     gr.add_argument("--permissions", help="narrow the token: contents=read,pull_requests=write,...")
