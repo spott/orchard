@@ -99,8 +99,9 @@ echo "is anything failing in the cluster?" | dev agent task run --wait 60
   worktree, `--base BRANCH` another starting point. The same request within
   ten minutes returns the first launch.
 - **`ls`** gives evidence, not a verdict, because session titles go stale:
-  the agent's state and current step, Claude Code's latest recap, the last
-  three prompts, branch, pull request, original prompt.
+  the agent's state and current step, Claude Code's latest recap (for
+  codex and pi, which write none, their last reply), the last three prompts,
+  branch, pull request, original prompt.
 - **`task run [WORKSPACE]`** asks one question without a session, in an
   existing workspace (default: `agents.defaultWorkspace`). `task result ID`
   fetches a later answer. Nobody can approve anything for it, so what would

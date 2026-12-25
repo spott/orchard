@@ -272,6 +272,72 @@ def test_snapshot_without_a_transcript_shows_the_screen(home):
     assert s["screen_tail"] == "line\n\nlast" and "recent_prompts" not in s
 
 
+def _lines(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # The end can be a line that is still being written.
+    path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries) + '{"role":"user", "UserMessage')
+    return path
+
+
+def _codex_item(kind, text, **kw):
+    word = "text" if kind == "UserMessage" else "Text"
+    return {"timestamp": "T", "type": "event_msg", "payload": {"type": "item_completed", "item": {
+        "type": kind, "content": [{"type": word, "text": text}], **kw}}}
+
+
+def test_snapshot_reads_codex_from_the_file_it_has_open(home, monkeypatch):
+    def rollout(stamp, source, *items):
+        return _lines(home / "codex" / f"rollout-{stamp}.jsonl",
+                      [{"type": "session_meta", "payload": {"thread_source": source}}, *items])
+
+    before = rollout("1", "user", _codex_item("UserMessage", "before /new"))
+    now = rollout("2", "user", *[_codex_item("UserMessage", t) for t in ("zero", "one", "two", '<hc from="t1">ping</hc>')],
+                  _codex_item("AgentMessage", "Done; tests pass.", phase="final_answer"),
+                  _codex_item("UserMessage", "three"), _codex_item("AgentMessage", "Looking.", phase="commentary"))
+    reviewer = rollout("3", "guardian_review", _codex_item("UserMessage", "Assess this action"))
+    fds = home / "proc" / "77" / "fd"
+    fds.mkdir(parents=True)
+    for n, target in enumerate((before, now, reviewer, home / "gone" / "rollout-9.jsonl", home / "hc.json")):
+        (fds / str(n)).symlink_to(target)
+    monkeypatch.setattr(inside, "PROC", str(home / "proc"))
+    hc_state(home, terms={"t1": _term(status={"app": "codex"}, foreground={"argv": ["codex"], "pid": 77})})
+    s = inside.v_snapshot({})["sessions"][0]
+    assert [p["text"] for p in s["recent_prompts"]] == ["one", "two", "three"]
+    assert s["last_reply"] == {"at": "T", "text": "Done; tests pass."}
+    assert "screen_tail" not in s and "recap" not in s
+
+
+def _pi(home, name, cwd, *messages):
+    return _lines(home / ".pi" / "agent" / "sessions" / "x" / f"{name}.jsonl", [{"type": "session", "cwd": cwd}] + [
+        {"type": "message", "timestamp": "T", "message": {"role": r, "content": [{"type": "text", "text": t}], **kw}}
+        for r, t, kw in messages])
+
+
+def test_snapshot_reads_pi_by_label_or_when_only_one_file_fits(home):
+    term = _term(status={"app": "pi"}, foreground={"argv": ["pi"], "pid": 77}, created_ms=60_000)
+    cwd = term["cwd"]
+    old = _pi(home, "old", cwd, ("user", "yesterday", {}))
+    os.utime(old, (1, 1))
+    _pi(home, "elsewhere", "/other", ("user", "not here", {}))
+    a = _pi(home, "a", cwd, ("user", "fix it", {}), ("assistant", "let me look", {"stopReason": "toolUse"}),
+            ("assistant", "fixed", {"stopReason": "stop"}))
+
+    def snap(**kw):
+        hc_state(home, terms={"t1": {**term, **kw}}, screen="screen")
+        return inside.v_snapshot({})["sessions"][0]
+
+    s = snap()
+    assert [p["text"] for p in s["recent_prompts"]] == ["fix it"] and s["last_reply"]["text"] == "fixed"
+    # Two could be it: show the screen rather than someone else's prompts.
+    _pi(home, "b", cwd, ("user", "other work", {}))
+    s = snap()
+    assert "recent_prompts" not in s and s["screen_tail"] == "screen"
+    # The label decides, unless an earlier pi left it.
+    assert snap(labels={"heeler.session": json.dumps({"file": str(a), "pid": 77})})["last_reply"]["text"] == "fixed"
+    assert "last_reply" not in snap(labels={"heeler.session": json.dumps({"file": str(a), "pid": 5})})
+    assert "last_reply" not in snap(labels={"heeler.session": "[not json"})
+
+
 def test_send_goes_to_agents_not_shells(home):
     hc_state(home, terms={"t1": _term(), "t2": _term(address="t2", foreground={"argv": ["zsh"]}), "t3": _term(address="t3", state="exited")})
     assert inside.v_send({"terminal": "t1", "text": "--force"}) == {"sent": True}
