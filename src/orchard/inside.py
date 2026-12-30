@@ -703,7 +703,7 @@ def listening():
             # if it holds a capability or began as root: what it takes to use
             # a port below 1024. So a likely server: name it, without its port.
             # systemd and logins are the other programs that hide.
-            found = set() if re.match(r"\(?(systemd|sshd|sd-pam|su\b|sudo)", os.path.basename(argv[0].split(" ")[0])) else {0}
+            found = set() if re.match(r"\(?(systemd|sshd|sftp-server|sd-pam|su\b|sudo)", os.path.basename(argv[0].split(" ")[0])) else {0}
         except OSError:
             continue
         out |= {(port, command(argv)) for port in found}
