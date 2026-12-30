@@ -67,6 +67,15 @@ Orchard is a small Python package (standard library only) plus a NixOS module:
   swaps the parked instance back (`--restore` also resets the volume to the
   snapshot); `rebase --prune NAME` deletes parked instances and snapshots.
   Same image as the current one: no-op.
+  **Agent sessions come back:** every open Claude Code and codex conversation
+  is reopened in its old folder, where it waits for a prompt; nothing carries
+  on by itself. If an agent is in the middle of a turn, or a one-shot task is
+  running, the rebase is refused: `--wait` waits for them, `--force`
+  interrupts them. The answer lists what came back, what did not (pi, and
+  anything nobody had written in yet) and which other terminals and servers
+  ended. Background commands, unsent text and `/tmp` are lost. A failed
+  reopen does not fail the rebase; `dev agent resume NAME` tries again.
+  After `--rollback --restore` nothing is reopened.
 - **`update [NAME...]`** runs `nix flake update nixpkgs` (and
   `nixpkgs-stable`) in every `~/work/*` project with a flake, as the
   workspace user, in the named or all running workspaces: the re-lock step

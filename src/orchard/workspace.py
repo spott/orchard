@@ -624,13 +624,16 @@ class Manager:
             n += 1
         return names.child(parent, n)
 
-    def rebase(self, name: str, image: str | None = None) -> tuple[Workspace, str | None]:
+    def rebase(
+        self, name: str, image: str | None = None, before_stop: Callable[[Workspace], None] | None = None
+    ) -> tuple[Workspace, str | None]:
         """Move a workspace onto another image, keeping its volume, address,
         metadata and identity (host keys, machine-id, self-service key). The
         volume gets a `pre-rebase-<stamp>` snapshot first; the old instance is
         kept, stopped and unmanaged, as `<name>-old-<stamp>` for `--rollback`
-        until `--prune`. Returns (workspace, old instance name or None if
-        nothing was done)."""
+        until `--prune`. `before_stop` sees the running workspace last, and
+        calls the rebase off by raising. Returns (workspace, old instance name
+        or None if nothing was done)."""
         cfg = self.cfg
         with locks.held(cfg.lock_dir, name):
             ws = self.require(name)
@@ -653,6 +656,8 @@ class Manager:
                 # pull goes through the container and leaves nothing mounted.
                 identity = self._pull_identity(inst_name, tmp)
                 if ws.running:
+                    if before_stop:
+                        before_stop(ws)
                     self.reserve_address(ws)
                     self.log(f"stopping {name}")
                     self.inc.stop(inst_name)
@@ -703,7 +708,9 @@ class Manager:
             self.log(f"{name} is on image {target[:12]}; `dev rebase --rollback {name}` returns to {old}, `--prune` drops it")
             return new, old
 
-    def rebase_rollback(self, name: str, restore: bool = False) -> tuple[Workspace, str]:
+    def rebase_rollback(
+        self, name: str, restore: bool = False, before_stop: Callable[[Workspace], None] | None = None
+    ) -> tuple[Workspace, str]:
         """Swap the newest `<name>-old-*` instance back in; the rebased
         instance is parked the same way (prune removes both). With restore,
         the volume is reset to the newest pre-rebase snapshot as well."""
@@ -718,6 +725,8 @@ class Manager:
             vol = cur.volume or names.volume(name)
             inst_name = cur.instance
             if cur.running:
+                if before_stop:
+                    before_stop(cur)
                 self.log(f"stopping {name}")
                 self.inc.stop(inst_name, force=True)
             parked = self._free_old_name(name, stamp)

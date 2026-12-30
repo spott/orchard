@@ -27,7 +27,7 @@ if cmd == "run":
     labels = dict(rest[i + 1].split("=", 1) for i, w in enumerate(rest) if w == "--label")
     argv = rest[rest.index("--") + 1:]
     terms[a] = {{"address": a, "name": rest[rest.index("--name") + 1], "cwd": rest[rest.index("--cwd") + 1], "labels": labels,
-                "argv": argv, "state": data.get("new_state", "live"), "foreground": {{"argv": argv[4:], "pid": 4242}}}}
+                "argv": argv, "state": data.get("new_state", "live"), "foreground": {{"argv": argv[4:], "pid": 4242}}, "status": data.get("new_status")}}
     out({{"address": a}})
 if rest[0] not in terms: out({{"error": {{"kind": "not_found", "message": "no terminal"}}}}, 3)
 if cmd == "get": out(terms[rest[0]])
@@ -404,6 +404,127 @@ def test_task_updates_the_checkout_first_and_says_when_it_could_not(home):
     assert _task(update=True)["notes"] == [] and (home / "work" / "iac" / "b").exists()
     sh(home / "work" / "iac", "git", "remote", "set-url", "origin", str(home / "nowhere"))
     assert "out of date" in _task(update=True)["notes"][0]
+
+
+# -- over a rebase -------------------------------------------------------------------------
+
+SID, OLD = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+
+
+def _claude_process(home, monkeypatch, pid, sid, cwd, start="500", said=True):
+    """A running claude: its own record, its /proc entry, its transcript."""
+    monkeypatch.setattr(inside, "PROC", str(home / "proc"))
+    (home / "proc" / str(pid)).mkdir(parents=True, exist_ok=True)
+    (home / "proc" / str(pid) / "stat").write_text(f"{pid} (a b) c) S " + " ".join(["0"] * 18) + " 500 0 0\n")
+    (home / "claude" / "sessions").mkdir(parents=True, exist_ok=True)
+    (home / "claude" / "sessions" / f"{pid}.json").write_text(json.dumps({"sessionId": sid, "procStart": start, "cwd": str(cwd)}))
+    if said:
+        _lines(home / "claude" / "projects" / inside.re.sub("[^A-Za-z0-9]", "-", str(cwd)) / f"{sid}.jsonl", [{"type": "user"}])
+
+
+def test_sessions_says_what_can_be_reopened(home, monkeypatch):
+    iac = str(home / "work" / "iac")
+    moved = str(home / "work" / "iac" / "sub_dir")
+    _claude_process(home, monkeypatch, 10, SID, moved)
+    _claude_process(home, monkeypatch, 11, OLD, iac, start="499")  # left by an earlier process 11
+    _claude_process(home, monkeypatch, 12, "3" * 8, iac, said=False)
+    front = {"argv": ["/bin/claude", "--plugin-dir", "/nix/x", "--permission-mode", "auto", "--model=opus", "--session-id", OLD, "do --model x"], "pid": 10}
+    hc_state(home, terms={
+        "t1": _term(cwd=iac, name="fix", title="⠸ Fix", keep=True, foreground=front, status={"app": "claude-code", "state": "working"},
+                    labels={"orchard.launch": "l-1", "heeler.session": "{}", "heeler.launch-session": OLD}),
+        "t2": _term(cwd=iac, foreground={"argv": ["claude"], "pid": 11}),
+        "t3": _term(cwd=iac, foreground={"argv": ["claude"], "pid": 12}),
+        "t4": _term(cwd=iac, foreground={"argv": ["pi"], "pid": 13}),
+        "t5": _term(cwd=iac, foreground={"argv": ["-zsh"], "pid": 14}),
+        "t6": _term(cwd=iac, foreground={"argv": ["npm", "run", "dev"], "pid": 15}),
+        "t7": _term(cwd=iac, state="finished", foreground=None),
+    })
+    got = inside.v_sessions({})
+    one, stale, silent, pi = got["sessions"]
+    # The id after `/clear`, the folder the conversation belongs to.
+    assert (one["conversation"], one["cwd"], one["state"], one["name"], one["keep"]) == (SID, moved, "working", "fix", True)
+    assert one["title"] == "Fix"
+    assert one["options"] == ["--permission-mode", "auto", "--model=opus"]
+    assert one["labels"] == {"orchard.launch": "l-1", "heeler.launch-session": SID}
+    assert [s["conversation"] for s in (stale, silent, pi)] == [None, None, None]
+    assert "could not tell" in stale["why"] and "nothing had been said" in silent["why"] and "pi" in pi["why"]
+    assert [o["command"] for o in got["others"]] == ["npm run dev"]
+
+
+def test_sessions_takes_the_codex_conversation_used_last(home, monkeypatch):
+    def rollout(sid, at):
+        path = _lines(home / ".codex" / "sessions" / "2026" / "12" / "29" / f"rollout-2026-{sid}.jsonl", [{"payload": {"id": sid, "thread_source": "user"}}])
+        os.utime(path, (at, at))
+        return path
+    monkeypatch.setattr(inside, "PROC", str(home / "proc"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (home / "proc" / "7" / "fd").mkdir(parents=True)
+    # Gone back to the older conversation: its name sorts first.
+    for n, path in enumerate([rollout(SID, 200), rollout(OLD, 100)]):
+        (home / "proc" / "7" / "fd" / str(n)).symlink_to(path)
+    argv = ["node", "/x/codex", "resume", "-s", "read-only", "-c", 'projects={"/x"={}}', "-c", "a=1", OLD]
+    hc_state(home, terms={"t1": _term(cwd="/x", foreground={"argv": argv, "pid": 7})})
+    s = inside.v_sessions({})["sessions"][0]
+    assert s["conversation"] == SID and s["options"] == ["-s", "read-only", "-c", "a=1"] and "several" in s["note"]
+
+
+def test_listening_names_servers_but_not_agents(home, monkeypatch):
+    proc = home / "proc"
+    monkeypatch.setattr(inside, "PROC", str(proc))
+    (proc / "net").mkdir(parents=True)
+    row = "0: 0100007F:{:04X} 0:0 {} 0:0 0:0 0 1000 0 {} 1\n"
+    (proc / "net" / "tcp").write_text("head\n" + row.format(8000, "0A", 1) + row.format(9000, "0A", 2) + row.format(7000, "01", 3))
+    for pid, inode, cmd in ((1, 1, "python3\0-m\0http.server\0"), (2, 2, "/bin/claude\0"), (3, 3, "curl\0")):
+        (proc / str(pid) / "fd").mkdir(parents=True)
+        (proc / str(pid) / "fd" / "3").symlink_to(f"socket:[{inode}]")
+        (proc / str(pid) / "cmdline").write_text(cmd)
+    assert inside.listening() == [{"port": 8000, "command": "python3 -m http.server"}]
+
+
+def _saved(home, **kw):
+    return {"agent": "claude", "conversation": SID, "cwd": str(home / "work" / "iac"), "name": "fix", "labels": {"orchard.launch": "l-1"},
+            "keep": True, "options": ["--permission-mode", "auto"], **kw}
+
+
+def test_resume_opens_each_conversation_once(home, monkeypatch):
+    iac = home / "work" / "iac"
+    _claude_process(home, monkeypatch, 4242, SID, iac)
+    hc_state(home, new_status={"state": "idle"})
+    got = inside.v_resume({"sessions": [_saved(home), _saved(home), _saved(home, conversation=OLD), _saved(home, cwd="/gone")], "settle": 0})["sessions"]
+    assert [r["result"] for r in got] == ["open", "already_open", "gone", "already_open"]
+    runs = [c for c in hc_state(home)["log"] if c[0] == "run"]
+    assert len(runs) == 1 and "--keep" in runs[0] and "orchard.launch=l-1" in runs[0]
+    # No prompt: it waits.
+    assert runs[0][-5:] == ["claude", "--permission-mode", "auto", "--resume", SID]
+    assert inside.v_resume({"sessions": [_saved(home)], "settle": 0})["sessions"][0]["result"] == "already_open"
+
+
+@pytest.mark.parametrize("state, result", [
+    ({"new_status": {"state": "blocked", "msg": "resume from summary"}}, "asks"),
+    ({"new_status": None}, "unclear"),
+    ({"new_state": "finished"}, "failed"),
+])
+def test_resume_says_when_an_agent_is_not_back(home, monkeypatch, state, result):
+    _claude_process(home, monkeypatch, 4242, SID, home / "work" / "iac")
+    hc_state(home, screen="some words", **state)
+    got = inside.v_resume({"sessions": [_saved(home)], "settle": 0})["sessions"][0]
+    assert got["result"] == result and ("some words" in got["message"] or "from summary" in got["message"])
+
+
+def test_resume_codex_by_id_in_a_trusted_folder(home, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    _lines(home / ".codex" / "sessions" / "2026" / "12" / "29" / f"rollout-x-{SID}.jsonl", [{}])
+    inside.v_resume({"sessions": [_saved(home, agent="codex", options=["-s", "read-only"])], "settle": 0})
+    argv = [c for c in hc_state(home)["log"] if c[0] == "run"][0]
+    assert argv[-7:-2] == ["codex", "resume", "-s", "read-only", "-c"] and "trusted" in argv[-2] and argv[-1] == SID
+
+
+def test_cleanup_keeps_worktrees_that_wait_for_their_agent(home):
+    cwd = launch()["cwd"]
+    hc_state(home, terms={})
+    os.utime(os.path.join(cwd, ".git"), (1, 1))
+    assert inside.v_cleanup({"dry_run": True, "keep": [cwd]})["kept"][0]["why"] == "in use"
+    assert inside.v_cleanup({"dry_run": True})["removed"]
 
 
 def test_the_script_stands_alone(home):
