@@ -665,6 +665,16 @@ def open_conversation(agent, term):
     return (head or {}).get("id"), cwd, note
 
 
+def command(argv):
+    """On one line, without the long folder of a program in the Nix store."""
+    return clip(" ".join(" ".join([os.path.basename(argv[0]), *argv[1:]]).split()), 100)
+
+
+def mine(proc):
+    with open(f"{proc}/status") as f:
+        return any(ln.startswith("Uid:") and ln.split()[1] == str(os.getuid()) for ln in f)
+
+
 def listening():
     """Ports that programs of this user listen on, agents' own aside."""
     ports = {}
@@ -675,19 +685,29 @@ def listening():
         except OSError:
             continue
         ports.update({r[9]: int(r[1].rpartition(":")[2], 16) for r in rows if r[3] == "0A"})
-    out = {}
-    for fd in glob.glob(f"{PROC}/[0-9]*/fd/*"):
+    out = set()
+    for proc in glob.glob(f"{PROC}/[0-9]*"):
         try:
-            port = ports.get(os.readlink(fd)[len("socket:["):-1])
-            if port is None:
+            if not mine(proc):
                 continue
-            with open(os.path.join(os.path.dirname(os.path.dirname(fd)), "cmdline")) as f:
-                argv = f.read().split("\0")
+            with open(f"{proc}/cmdline") as f:
+                argv = f.read().rstrip("\0").split("\0")
         except OSError:
             continue
-        if not agent_in(argv) and os.path.basename(argv[0]) != "hc":
-            out[port] = clip(" ".join(argv), 80)
-    return [{"port": p, "command": c} for p, c in sorted(out.items())]
+        if agent_in(argv) or os.path.basename(argv[0]) in ("", "hc", "herdr-core"):
+            continue
+        try:
+            found = {ports.get(os.readlink(fd)[len("socket:["):-1]) for fd in (f"{proc}/fd/{n}" for n in os.listdir(f"{proc}/fd"))} - {None}
+        except PermissionError:
+            # The kernel hides what a program has open, from its own user too,
+            # if it holds a capability or began as root: what it takes to use
+            # a port below 1024. So a likely server: name it, without its port.
+            # systemd and logins are the other programs that hide.
+            found = set() if re.match(r"\(?(systemd|sshd|sd-pam|su\b|sudo)", os.path.basename(argv[0].split(" ")[0])) else {0}
+        except OSError:
+            continue
+        out |= {(port, command(argv)) for port in found}
+    return [{"port": port or None, "command": c} for port, c in sorted(out)]
 
 
 def v_sessions(a):
@@ -705,7 +725,7 @@ def v_sessions(a):
         agent = agent_in(argv)
         if agent is None:
             if os.path.basename(argv[0] if argv else "").lstrip("-") not in SHELLS or len(argv) > 2:
-                others.append({"terminal": term["address"], "command": clip(" ".join(argv), 80)})
+                others.append({"terminal": term["address"], "command": command(argv)})
             continue
         status = term.get("status") or {}
         s = {"terminal": term["address"], "agent": agent, "state": status.get("state") or "unknown",

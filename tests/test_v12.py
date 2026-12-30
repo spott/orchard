@@ -41,7 +41,7 @@ def test_rebase_reopens_what_was_open(make, inc, inside, ws):  # noqa: F811
     assert old and new.fingerprint == NEW and inside.verbs() == ["sessions", "resume"]
     assert inside.calls[-1][2]["sessions"] == [seen()]
     assert [(s["was"], s["session"], s["result"], s["interrupted"]) for s in report["sessions"]] == [("foo/t1", "foo/t1", "open", False)]
-    assert report["ended"] == ["foo/t5 npm run dev", "port 8000 x"]
+    assert report["ended"] == ["foo/t5 npm run dev", "port 8000: x"]
     with pytest.raises(AgentError, match="nothing to reopen"):
         a.resume(ws)
 
@@ -150,7 +150,7 @@ def test_the_command_line(make, gmgr, inside, ws, monkeypatch, capsys):  # noqa:
     assert args.fn(gmgr, args) == 0
     out = capsys.readouterr().out
     assert "foo/t1 -> foo/t1  claude  reopened: Fix search" in out
-    assert "foo/t2  claude  NOT reopened: Fix search; nothing had been said in it yet" in out and "ended: port 8000 x" in out
+    assert "foo/t2  claude  NOT reopened: Fix search; nothing had been said in it yet" in out and "ended: port 8000: x" in out
     args = cli.build_parser(None).parse_args(["rebase", ws, "--json"])
     assert args.fn(gmgr, args) == 0 and json.loads(capsys.readouterr().out)["sessions"] == []
     with pytest.raises(SystemExit):

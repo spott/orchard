@@ -478,7 +478,24 @@ def test_listening_names_servers_but_not_agents(home, monkeypatch):
         (proc / str(pid) / "fd").mkdir(parents=True)
         (proc / str(pid) / "fd" / "3").symlink_to(f"socket:[{inode}]")
         (proc / str(pid) / "cmdline").write_text(cmd)
+        (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{os.getuid()}\t0\t0\t0\n")
     assert inside.listening() == [{"port": 8000, "command": "python3 -m http.server"}]
+    # Allowed to use port 80, so what it has open is hidden; so is a login's.
+    for pid, cmd in ((4, "/nix/store/x/bin/python3\0serve.py\0"), (5, "sshd-session: me@notty\0"), (6, "(sd-pam)\0"), (7, "someone else's\0"),
+                     (8, "/lib/systemd/systemd\0--user\0")):
+        (proc / str(pid) / "fd").mkdir(parents=True)
+        (proc / str(pid) / "fd" / "3").symlink_to("hidden")
+        (proc / str(pid) / "cmdline").write_text(cmd)
+        (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{os.getuid() + (pid == 7)}\t0\t0\t0\n")
+    real = os.readlink
+
+    def readlink(path):
+        if real(path) == "hidden":
+            raise PermissionError(path)
+        return real(path)
+
+    monkeypatch.setattr(inside.os, "readlink", readlink)
+    assert inside.listening() == [{"port": None, "command": "python3 serve.py"}, {"port": 8000, "command": "python3 -m http.server"}]
 
 
 def _saved(home, **kw):
