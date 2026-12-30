@@ -27,9 +27,10 @@ APPS = {"claude-code": "claude", "codex": "codex", "pi": "pi"}
 HOME = os.path.expanduser("~")
 WORK = os.path.join(HOME, "work")
 TREES = os.path.join(WORK, ".worktrees")
+PROC = "/proc"
 TAIL_BYTES = 4 << 20  # how much of a transcript's end is searched
 PROMPT_CHARS = 600
-RECAP_CHARS = 1200
+RECAP_CHARS = 1200  # also for an agent's last reply
 SCREEN_CHARS = 60_000
 ANSWER_CHARS = 100_000
 YOUNG = 3600  # a worktree this fresh may still be waiting for its agent
@@ -146,6 +147,27 @@ def prompt_text(entry):
     return None if not content or content.startswith("<") else content
 
 
+def newest_lines(path):
+    """The lines at the end of a session file, last one first."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TAIL_BYTES))
+            return f.read().split(b"\n")[::-1]
+    except OSError:
+        return []
+
+
+def first_line(path):
+    """A session file's header, or {}."""
+    try:
+        with open(path, "rb") as f:
+            head = json.loads(f.readline(TAIL_BYTES))
+        return head if isinstance(head, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def transcript(sid):
     """Recap, recent prompts and pull request from a Claude Code transcript.
     The format is Claude Code's own and undocumented: whatever is missing or
@@ -156,15 +178,8 @@ def transcript(sid):
     paths = glob.glob(os.path.join(config_dir(), "projects", "*", f"{sid}.jsonl"))
     if not paths:
         return out
-    try:
-        with open(paths[0], "rb") as f:
-            size = f.seek(0, os.SEEK_END)
-            f.seek(max(0, size - TAIL_BYTES))
-            lines = f.read().split(b"\n")
-    except OSError:
-        return out
     prompts = []
-    for raw in reversed(lines):
+    for raw in newest_lines(paths[0]):
         if not (b'"away_summary"' in raw or b'"pr-link"' in raw or b'"type":"user"' in raw):
             continue
         try:
@@ -186,6 +201,111 @@ def transcript(sid):
     if prompts:
         out["recent_prompts"] = prompts[::-1]  # oldest first
     return out
+
+
+# codex and pi write no recap. What stands in for it is the agent's last reply,
+# which usually ends with where the work stands. Their formats are as
+# undocumented as Claude Code's, so the same rule holds: leave out, never fail.
+
+
+def codex_file(term):
+    """codex keeps the file of its current conversation open. Its automatic
+    reviewer and its subagents have files of their own, which are not it."""
+    pid = (term.get("foreground") or {}).get("pid")
+    found = set()
+    for fd in glob.glob(f"{PROC}/{pid}/fd/*"):
+        try:
+            path = os.readlink(fd)
+        except OSError:
+            continue
+        name = os.path.basename(path)
+        if name.startswith("rollout-") and name.endswith(".jsonl"):
+            head = first_line(path).get("payload")
+            if isinstance(head, dict) and head.get("thread_source") in (None, "user"):
+                found.add(path)
+    return max(found, key=os.path.basename, default=None)  # the name starts with the time
+
+
+def pi_file(term):
+    """pi does not keep its file open. Heeler's extension, which the image
+    installs, labels the terminal with it; without that, it is the one session
+    of this folder written to since the terminal opened, if there is only one."""
+    pid = (term.get("foreground") or {}).get("pid")
+    try:
+        label = json.loads((term.get("labels") or {}).get("heeler.session") or "{}")
+        if label.get("pid") == pid and os.path.isfile(label.get("file") or ""):
+            return label["file"]
+    except (ValueError, AttributeError, TypeError):
+        pass
+    began = (term.get("created_ms") or float("inf")) / 1000
+    found = []
+    for path in glob.glob(os.path.join(HOME, ".pi", "agent", "sessions", "*", "*.jsonl")):
+        try:
+            if os.stat(path).st_mtime >= began and first_line(path).get("cwd") == term.get("cwd"):
+                found.append(path)
+        except OSError:
+            continue
+    return found[0] if len(found) == 1 else None
+
+
+def codex_message(e):
+    item = (e.get("payload") or {}).get("item") or {}
+    if item.get("type") == "UserMessage":
+        return "user", item.get("content")
+    if item.get("type") == "AgentMessage" and item.get("phase") in (None, "final_answer"):
+        return "reply", item.get("content")
+    return None, None
+
+
+def pi_message(e):
+    message = e.get("message") or {}
+    if message.get("role") == "user":
+        return "user", message.get("content")
+    if message.get("role") == "assistant" and message.get("stopReason") == "stop":
+        return "reply", message.get("content")
+    return None, None
+
+
+def joined(content):
+    if isinstance(content, str):
+        return content.strip()
+    # codex writes "text" for the human and "Text" for itself.
+    return "\n".join(str(b.get("text") or "") for b in content or []
+                     if isinstance(b, dict) and str(b.get("type")).lower() == "text").strip()
+
+
+def session_file(path, message, markers):
+    """Recent prompts and the last reply. `markers` tell which lines are
+    worth parsing; `message` says what one of them is."""
+    out, prompts = {}, []
+    for raw in newest_lines(path) if path else []:
+        if not any(m in raw for m in markers):
+            continue
+        try:
+            e = json.loads(raw)
+            kind, content = message(e)
+            text = joined(content)
+            if not text:
+                continue
+            if kind == "reply" and "last_reply" not in out:
+                out["last_reply"] = {"at": e.get("timestamp"), "text": clip(text, RECAP_CHARS)}
+            elif kind == "user" and not text.startswith("<"):  # from another agent, or a command's output
+                prompts.append({"at": e.get("timestamp"), "text": clip(text, PROMPT_CHARS)})
+        except (ValueError, AttributeError, TypeError):
+            continue
+        if len(prompts) == 3:
+            break
+    if prompts:
+        out["recent_prompts"] = prompts[::-1]  # oldest first
+    return out
+
+
+def evidence(agent, term):
+    if agent == "claude":
+        return transcript(conversation(term))
+    if agent == "codex":
+        return session_file(codex_file(term), codex_message, (b'"UserMessage"', b'"AgentMessage"'))
+    return session_file(pi_file(term), pi_message, (b'"role":"user"', b'"role":"assistant"'))
 
 
 def checkout(cwd):
@@ -236,8 +356,7 @@ def session(term, brief=False):
     out["title"] = term.get("title") or None
     out["cwd"] = term.get("cwd")
     out.update(checkout(term.get("cwd")))
-    if out["agent"] == "claude":
-        out.update(transcript(conversation(term)))
+    out.update(evidence(out["agent"], term))
     if "recap" not in out and "recent_prompts" not in out:
         out["screen_tail"] = "\n".join(screen(term["address"], 0).splitlines()[-15:])
     return out
@@ -452,7 +571,8 @@ def v_launch(a):
 TASK_NOTE = """You are answering one question and nobody can reply to you: finish with a complete answer.
 Do not change files, branches or commits: other agents may be working in this checkout.
 Other work in this workspace: git worktrees are in {trees}; Claude Code conversations are the \
-.jsonl files under {projects}, one folder per working directory, newest last by time."""
+.jsonl files under {projects}, one folder per working directory, newest last by time; \
+codex's are under {home}/.codex/sessions, one folder per day, and pi's under {home}/.pi/agent/sessions."""
 
 
 def pid_file(task):
@@ -478,7 +598,7 @@ def v_task(a):
         p = git(repo, "pull", "--ff-only", "--quiet", timeout=90)
         if p.returncode != 0:
             notes.append(f"the {os.path.basename(repo)} checkout may be out of date: {last_line(p)}")
-    note = TASK_NOTE.format(trees=TREES, projects=os.path.join(config_dir(), "projects"))
+    note = TASK_NOTE.format(trees=TREES, projects=os.path.join(config_dir(), "projects"), home=HOME)
     outfile = None
     if agent == "claude":
         argv = ["claude", "-p", "--output-format", "json", "--permission-mode", "auto",

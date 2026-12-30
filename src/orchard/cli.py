@@ -183,7 +183,7 @@ def _agent_ls(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
         if ws.get("error"):
             out.append(f"{ws['name']}: {ws['error']['message']}")
         for s in ws["sessions"]:
-            doing = s.get("activity") or (s.get("recap") or {}).get("text") or (s.get("recent_prompts") or [{}])[-1].get("text") or s.get("title") or ""
+            doing = s.get("activity") or (s.get("recap") or s.get("last_reply") or {}).get("text") or (s.get("recent_prompts") or [{}])[-1].get("text") or s.get("title") or ""
             out.append(f"{s['session']:<28} {s['agent']:<7} {s['state']:<8} {s.get('branch') or '-':<28} {' '.join(doing.split())[:110]}")
     for r in data["launches"] + data["tasks"]:
         why = f"  {r['error']['message']}" if r.get("error") else ""
