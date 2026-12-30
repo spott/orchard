@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable
 
 from . import OrchardError, locks, names
 from .config import READ_ALL, Config
-from .github import GitHub
+from .github import REPOS_RECHECK, GitHub
 from .incus import Incus, IncusError
 from .k8s import K8s
 from .secrets import ENV_FILE, FILE_NAME_RE, Secrets
@@ -1086,7 +1086,7 @@ class Manager:
         # Fail closed, unlike `name.repo`: a bare name only becomes a clone
         # when the repository list is in hand and has it.
         full = f"{self.cfg.github_owner}/{name}"
-        return full if self._repo_listed(full) is True else None
+        return full if self._repo_listed(full, REPOS_RECHECK) is True else None
 
     def _set_grants(self, ws: Workspace, grants: list[dict[str, Any]]) -> Workspace:
         if grants:
@@ -1537,23 +1537,20 @@ class Manager:
         rep = names.repo(name)
         if not rep or not self.cfg.github_owner:
             return True
-        return self._repo_reachable(f"{self.cfg.github_owner}/{rep}")
+        # Any lookup on the network gets here, so typos share one recheck a minute.
+        return self._repo_reachable(f"{self.cfg.github_owner}/{rep}", REPOS_RECHECK)
 
-    def _repo_reachable(self, full_repo: str) -> bool:
+    def _repo_reachable(self, full_repo: str, recheck: float = 0) -> bool:
         """Is `owner/repo` in the App's installation? True when GitHub is not
         configured, or cannot be asked and nothing is cached (fail open: the
         mint then fails with GitHub's own answer)."""
-        return self._repo_listed(full_repo) is not False
+        return self._repo_listed(full_repo, recheck) is not False
 
-    def _repo_listed(self, full_repo: str) -> bool | None:
+    def _repo_listed(self, full_repo: str, recheck: float = 0) -> bool | None:
         """Whether the App's installation lists `owner/repo`; None when there
-        is no App or its repository list cannot be had right now."""
-        if self.github is None:
-            return None
-        repos = self.github.installed_repos()
-        if repos is None:
-            return None
-        return full_repo.lower() in {r.lower() for r in repos}
+        is no App or its repository list cannot be had right now. A miss asks
+        GitHub again, at most every `recheck` seconds."""
+        return None if self.github is None else self.github.has_repo(full_repo, recheck)
 
     # -- secrets, shared volume, clone ---------------------------------------
 

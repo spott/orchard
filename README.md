@@ -179,7 +179,8 @@ the key never enters a workspace.
 
 A lookup of `name.repo` for a repository the App does not reach answers
 NXDOMAIN and creates nothing (the installation's repository list is cached
-for an hour); a typo in the name part still creates, and `gc` reaps it. A
+for an hour; one that is not on it is looked up again, at once for `dev grant`
+and `--repo`, at most once a minute for lookups and bare names); a typo in the name part still creates, and `gc` reaps it. A
 bare name is never refused: it clones when the (cached) list has a
 repository of that name and is a plain workspace otherwise — including when
 the list cannot be fetched at all, so a GitHub outage degrades to "no clone",

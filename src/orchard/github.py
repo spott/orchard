@@ -30,6 +30,7 @@ from .config import Config
 
 TOKEN_MARGIN = 5 * 60  # reuse a cached token unless it expires within this
 REPOS_TTL = 3600  # how long the installation's repository list is trusted
+REPOS_RECHECK = 60  # and how long it is trusted when a lookup's repository is not on it
 TIMEOUT = 10.0
 
 
@@ -39,6 +40,10 @@ class GitHubError(OrchardError):
 
 def _b64(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _in(full_repo: str, repos: list[str]) -> bool:
+    return full_repo.lower() in {r.lower() for r in repos}
 
 
 def parse_expiry(stamp: str) -> float:
@@ -56,6 +61,7 @@ class GitHub:
         self.cfg = cfg
         self.log = log or (lambda msg: print(f"orchard: {msg}", file=sys.stderr, flush=True))
         self.now = now
+        self._listed_at = float("-inf")  # when GitHub was last asked for the repository list
 
     # -- plumbing (overridden by the test fake) -----------------------------
 
@@ -121,16 +127,17 @@ class GitHub:
 
     def installed_repos(self, max_age: float = REPOS_TTL) -> list[str] | None:
         """`owner/repo` of everything the installation can reach, from a cache
-        at most max_age old; refreshed with a metadata-only token. None when
+        at most max_age old (0: ask GitHub now); refreshed with a metadata-only token. None when
         GitHub cannot be asked and nothing is cached (callers decide)."""
         path = os.path.join(self._dir(), "repositories.json")
         try:
             st = os.stat(path)
             cached = json.load(open(path))
-            if self.now() - st.st_mtime < max_age:
+            if max_age and self.now() - st.st_mtime < max_age:
                 return cached
         except (OSError, ValueError):
             cached = None
+        self._listed_at = self.now()
         try:
             tok = self._mint(None, {"metadata": "read"})["token"]
             repos: list[str] = []
@@ -150,6 +157,23 @@ class GitHub:
         except GitHubError as e:
             self.log(f"warning: {e}; using the cached repository list" if cached is not None else f"warning: {e}")
             return cached
+
+    def has_repo(self, full_repo: str, recheck: float = 0) -> bool | None:
+        """Whether the installation reaches `owner/repo`; None when there is no
+        list to go by. A repository missing from the cached list may be newer
+        than the list, so GitHub is asked again before the answer is no,
+        unless that was done less than `recheck` seconds ago (also when it
+        failed: an outage must not cost a timeout per lookup)."""
+        asked = self._listed_at
+        repos = self.installed_repos()
+        if repos is not None and not _in(full_repo, repos) and self._listed_at == asked:
+            try:
+                asked = max(asked, os.stat(os.path.join(self._dir(), "repositories.json")).st_mtime)
+            except OSError:
+                pass
+            if not recheck or self.now() - asked >= recheck:
+                repos = self.installed_repos(max_age=0)
+        return None if repos is None else _in(full_repo, repos)
 
     def token(self, workspace: str, repos: list[str] | None, permissions: dict[str, str] | None = None) -> dict[str, Any]:
         """An installation token for `workspace` limited to `repos`

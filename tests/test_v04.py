@@ -299,6 +299,64 @@ def test_installation_and_repository_list_are_cached(gh):
     assert gh.installed_repos() == ["spott/iac", "spott/mcps", "spott/orchard"] and len(gh.requests) == n
 
 
+def _listings(gh):
+    return len([r for r in gh.requests if r[1].startswith("/installation/repositories")])
+
+
+@pytest.fixture
+def listed(gh):
+    """The repository list was cached five minutes ago; returns the clock."""
+    clock = [FROZEN.timestamp()]
+    write = gh._write
+
+    def dated(path, text):
+        write(path, text)
+        os.utime(path, (clock[0], clock[0]))
+
+    gh.now, gh._write = lambda: clock[0], dated
+    gh.installed_repos()
+    clock[0] += 300
+    return clock
+
+
+def test_a_repository_newer_than_the_cached_list_can_be_granted(gmgr, gh, listed):
+    gmgr.create("foo.iac")
+    with pytest.raises(OrchardError, match="no such repository spott/print-camera"):
+        gmgr.grant("foo.iac", "github", "print-camera")
+    # Created (or given to the App) right after the refusal: no waiting.
+    gh.repos.append("spott/print-camera")
+    gmgr.grant("foo.iac", "github", "print-camera")
+    # One that is on the list costs no request.
+    n = _listings(gh)
+    gmgr.grant("foo.iac", "github", "orchard")
+    assert _listings(gh) == n
+
+
+def test_lookups_of_unknown_repositories_share_one_recheck_a_minute(gmgr, gh, listed):
+    n = _listings(gh)
+    assert not gmgr.repo_allowed("a.nosuch") and not gmgr.repo_allowed("b.other")
+    assert _listings(gh) == n + 1
+    gh.repos.append("spott/print-camera")
+    listed[0] += 61
+    assert gmgr.repo_allowed("a.print-camera")
+    # GitHub down: the cached list still answers, and is not asked for each time.
+    listed[0] += 61
+    tries = []
+
+    def down(*a, **k):
+        tries.append(a)
+        raise GitHubError("down")
+
+    gh.request = down
+    assert not gmgr.repo_allowed("a.nosuch") and not gmgr.repo_allowed("b.other")
+    assert len(tries) == 1 and gmgr.repo_allowed("a.iac")
+
+
+def test_a_bare_name_clones_a_repository_newer_than_the_cached_list(gmgr, gh, listed):
+    gh.repos.append("spott/print-camera")
+    assert gmgr._repo_for("print-camera", None) == "spott/print-camera"
+
+
 def test_jwt_shape(gh):
     head, claims, sig = gh.jwt().split(".")
     import base64
