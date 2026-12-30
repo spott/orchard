@@ -283,6 +283,7 @@ def test_cli_verbs(monkeypatch, inc, cfg, capsys):
     capsys.readouterr()
     assert cli.main(["fork", "foo", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["parent"] == "foo"
+    inc.exec_out["foo"] = (0, '{"sessions": [], "others": [], "ports": []}', "")
     assert cli.main(["rebase", "foo", "--image", "next", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["previous"].startswith("foo-old-")
     assert cli.main(["rebase", "foo", "--rollback"]) == 0

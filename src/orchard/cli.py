@@ -105,16 +105,30 @@ def cmd_rebase(mgr: Manager, args: argparse.Namespace) -> int:
         removed = mgr.rebase_prune(args.name)
         _emit(args, {"removed": removed}, "\n".join(f"removed {n}" for n in removed) or f"nothing to prune for {args.name}")
         return 0
+    ws, old, report = agents.Agents(mgr).rebase(
+        args.name, args.image, rollback=args.rollback, restore=args.restore, wait=args.wait, force=args.force
+    )
+    lines = _reopened_lines(report["sessions"]) + [f"ended: {e}" for e in report["ended"]]
     if args.rollback:
-        ws, parked = mgr.rebase_rollback(args.name, restore=args.restore)
-        _emit(args, {**ws.as_dict(), "parked": parked}, f"{ws.name} {ws.status} {ws.ip} image {ws.image} (rebased instance kept as {parked})")
-        return 0
-    ws, old = mgr.rebase(args.name, args.image)
-    if old is None:
-        _emit(args, {**ws.as_dict(), "previous": None}, f"{ws.name} already on image {ws.image}")
+        _emit(args, {**ws.as_dict(), "parked": old, **report}, "\n".join([f"{ws.name} {ws.status} {ws.ip} image {ws.image} (rebased instance kept as {old})", *lines]))
+    elif old is None:
+        _emit(args, {**ws.as_dict(), "previous": None, **report}, f"{ws.name} already on image {ws.image}")
     else:
-        _emit(args, {**ws.as_dict(), "previous": old}, f"{ws.name} {ws.status} {ws.ip} image {ws.image} (previous instance kept as {old})")
+        _emit(args, {**ws.as_dict(), "previous": old, **report}, "\n".join([f"{ws.name} {ws.status} {ws.ip} image {ws.image} (previous instance kept as {old})", *lines]))
     return 0
+
+
+def _reopened_lines(sessions: list[dict[str, Any]]) -> list[str]:
+    says = {"open": "reopened", "already_open": "already open", "asks": "reopened, needs you", "unclear": "reopened, look at it",
+            "failed": "NOT reopened (`dev agent resume` tries again)", "gone": "NOT reopened", "not_reopened": "NOT reopened"}
+    out = []
+    for s in sessions:
+        where = f"{s['was']} -> {s['session']}" if s["session"] else s["was"]
+        extra = [s["message"]] if s["message"] else []
+        if s["interrupted"]:
+            extra.append("it was interrupted in the middle of a turn")
+        out.append(f"{where}  {s['agent']}  {says[s['result']]}: {s['title'] or s['cwd']}" + "".join(f"; {e}" for e in extra))
+    return out
 
 
 def cmd_update(mgr: Manager, args: argparse.Namespace) -> int:
@@ -211,6 +225,11 @@ def _agent_interrupt(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, s
     return d, json.dumps(d["result"])
 
 
+def _agent_resume(a: agents.Agents, args: argparse.Namespace) -> tuple[Any, str]:
+    d = a.resume(args.name)
+    return d, "\n".join(_reopened_lines(d["sessions"]))
+
+
 def _task_text(d: dict[str, Any]) -> str:
     if d["state"] == "done":
         extra = [f"note: {n}" for n in d.get("notes") or []] + [f"refused: {r}" for r in d.get("refused") or []]
@@ -259,6 +278,7 @@ def _agent_parser(ag: argparse.ArgumentParser, common: argparse.ArgumentParser) 
     rd.add_argument("--lines", type=int, default=0, help="lines of history above the screen")
     add(sub, "send", _agent_send, "type a prompt into a session", prompt=True).add_argument("session")
     add(sub, "interrupt", _agent_interrupt, "press a session's stop key").add_argument("session")
+    add(sub, "resume", _agent_resume, "reopen conversations that a rebase ended and could not bring back").add_argument("name", help="workspace")
     tk = sub.add_parser("task", help="ask one question, get one answer, no session").add_subparsers(dest="task_cmd", required=True, metavar="ACTION")
     tr = add(tk, "run", _task_run, "ask an existing workspace", prompt=True)
     tr.add_argument("name", nargs="?", help="workspace (default: the host's default one)")
@@ -499,6 +519,9 @@ def build_parser(cfg: Config | None = None) -> argparse.ArgumentParser:
     b.add_argument("--image", help="image alias or fingerprint (default: configured image)")
     b.add_argument("--rollback", action="store_true", help="swap the previous instance back in")
     b.add_argument("--restore", action="store_true", help="with --rollback: also reset the volume to the pre-rebase snapshot")
+    busy = b.add_mutually_exclusive_group()
+    busy.add_argument("--wait", action="store_true", help="wait until no agent is in the middle of a turn (default: refuse)")
+    busy.add_argument("--force", action="store_true", help="interrupt agents that are at work")
     b.add_argument("--prune", action="store_true", help="delete the previous instances and pre-rebase snapshots")
     u = add("update", cmd_update, "re-lock project flakes under ~/work to the image's nixpkgs")
     u.add_argument("names", nargs="*", help="workspaces (default: every running one)")

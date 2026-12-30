@@ -38,6 +38,9 @@ REPEAT = timedelta(minutes=10)
 # A launch still "starting" after this lost its worker.
 LAUNCH_LIMIT = timedelta(minutes=15)
 SHOW_ENDED = timedelta(days=1)
+# An agent in one of these waits for a prompt; anything else is in a turn.
+RESTING = ("idle", "done")
+WAIT_SECONDS = 10  # between two looks, for `rebase --wait`
 SNAPSHOT_SECONDS = 20
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,27}")
 REPO_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -128,7 +131,9 @@ class Agents:
         return d
 
     def _save(self, rec: dict[str, Any]) -> None:
-        path = os.path.join(self._dir(), rec["id"] + ".json")
+        self._write(os.path.join(self._dir(), rec["id"] + ".json"), rec)
+
+    def _write(self, path: str, rec: dict[str, Any]) -> None:
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
         try:
             os.fchmod(fd, 0o640)
@@ -419,6 +424,114 @@ class Agents:
                 self._inside(ws, "cancel", {"id": task_id}, 30)
         return {"schema": SCHEMA, **_public(rec)}
 
+    # -- over a rebase -------------------------------------------------------------
+    #
+    # The list of open conversations is kept here and not on the workspace's
+    # volume, where a fork would inherit it and open its parent's.
+
+    def _resume_path(self, name: str) -> str:
+        return os.path.join(self._dir(), f"resume-{name}.json")
+
+    def _pending(self, name: str) -> list[dict[str, Any]]:
+        """What was open before a rebase and has not been opened again."""
+        try:
+            with open(self._resume_path(name)) as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            return []
+        return [] if self._age(rec) > timedelta(days=self.cfg.agents_keep_days) else rec["sessions"]
+
+    def _keep_pending(self, name: str, sessions: list[dict[str, Any]]) -> None:
+        if sessions:
+            self._write(self._resume_path(name), {"at": self.mgr.now().isoformat(timespec="seconds"), "sessions": sessions})
+        elif os.path.exists(self._resume_path(name)):
+            os.unlink(self._resume_path(name))
+
+    def _survey(self, ws: Workspace, force: bool) -> dict[str, Any]:
+        """What runs in a workspace that is about to stop. Refuses if some of
+        it is in the middle of something."""
+        try:
+            got = self._inside(ws, "sessions", {}, 60)
+        except OrchardError as e:
+            if force:
+                self.mgr.log(f"warning: could not see what is running in {ws.name}, so nothing will be reopened: {e}")
+                return {"sessions": [], "others": [], "ports": []}
+            raise AgentError("unseen", f"could not see what is running in {ws.name}: {e}\n--force goes ahead without looking") from None
+        busy = [f"{ws.name}/{s['terminal']} {s['agent']} {s['state']}: {s.get('title') or s.get('cwd')}"
+                for s in got["sessions"] if s["state"] not in RESTING]
+        busy += [f"{r['id']} {r['agent']} {r['kind']}: {' '.join(r['prompt'].split())[:80]}" for r in self._records()
+                 if r["workspace"] == ws.name and r["state"] in ("starting", "running") and r.get("pending", True)]
+        if busy and not force:
+            raise AgentError("busy", "\n  ".join([f"agents are at work in {ws.name} (--wait waits for them, --force interrupts them):", *busy]))
+        return got
+
+    def rebase(
+        self, name: str, image: str | None = None, *, rollback: bool = False, restore: bool = False,
+        wait: bool = False, force: bool = False,
+    ) -> tuple[Workspace, str | None, dict[str, Any]]:
+        """`dev rebase`, with the agents' conversations opened again after it.
+        Returns what the manager does, and what became of the sessions. A
+        session that does not come back never fails the rebase."""
+        seen: dict[str, Any] = {}
+
+        def before_stop(ws: Workspace) -> None:
+            seen.update(self._survey(ws, force))
+            if not restore:
+                new = [s for s in seen["sessions"] if s["conversation"]]
+                ids = {s["conversation"] for s in new}
+                self._keep_pending(name, new + [s for s in self._pending(name) if s["conversation"] not in ids])
+
+        told = False
+        while True:
+            try:
+                if rollback:
+                    ws, old = self.mgr.rebase_rollback(name, restore=restore, before_stop=before_stop)
+                else:
+                    ws, old = self.mgr.rebase(name, image, before_stop=before_stop)
+                break
+            except AgentError as e:
+                if e.code != "busy" or not wait:
+                    raise
+                # Not while holding the workspace's lock: people log in meanwhile.
+                if not told:
+                    self.mgr.log("waiting for" + "\n ".join(["", *str(e).splitlines()[1:]]))
+                    told = True
+                self.mgr.sleep(WAIT_SECONDS)
+            except OrchardError:
+                if seen and self._pending(name):
+                    self.mgr.log(f"once {name} runs again, `dev agent resume {name}` opens its conversations")
+                raise
+        report: dict[str, Any] = {"sessions": [], "ended": []}
+        if old is None:
+            return ws, old, report
+        for s in seen.get("sessions") or []:
+            why = "its conversation went back to the snapshot, so it was not reopened" if restore and s["conversation"] else s.get("why")
+            if restore or not s["conversation"]:
+                report["sessions"].append(_reopened(name, s, {"result": "not_reopened", "message": why}))
+        report["ended"] = [f"{name}/{o['terminal']} {o['command']}" for o in seen.get("others") or []]
+        report["ended"] += [f"port {p['port']} {p['command']}" for p in seen.get("ports") or []]
+        if not restore and self._pending(name):
+            try:
+                report["sessions"] = self.resume(name)["sessions"] + report["sessions"]
+            except OrchardError as e:
+                self.mgr.log(f"warning: the conversations were not reopened: {e}; `dev agent resume {name}` tries again")
+        return ws, old, report
+
+    def resume(self, name: str) -> dict[str, Any]:
+        """Open what was open before the last rebase and is not open now."""
+        if self.by == GATEWAY:
+            raise AgentError("refused", "only an operator reopens conversations")
+        self._workspace(name)
+        with locks.held(self.cfg.lock_dir, f"{LOCK}-resume-{name}"):
+            pending = self._pending(name)
+            if not pending:
+                raise AgentError("not_found", f"nothing to reopen in {name}")
+            ws = self.mgr.start(name)
+            self.mgr.log(f"reopening {len(pending)} conversation{'s' if len(pending) > 1 else ''} in {name}")
+            got = self._inside(ws, "resume", {"sessions": pending}, 240)["sessions"]
+            self._keep_pending(name, [s for s, r in zip(pending, got) if r["result"] == "failed"])
+        return {"schema": SCHEMA, "workspace": name, "sessions": [_reopened(name, s, r) for s, r in zip(pending, got)]}
+
     # -- housekeeping (`dev gc`) -----------------------------------------------------
 
     def gc(self, dry_run: bool = False) -> list[str]:
@@ -434,7 +547,8 @@ class Agents:
             if not ws.running:
                 continue
             try:
-                got = self._inside(ws, "cleanup", {"dry_run": dry_run}, 120)
+                keep = [s["cwd"] for s in self._pending(ws.name)]
+                got = self._inside(ws, "cleanup", {"dry_run": dry_run, "keep": keep}, 120)
             except (AgentError, IncusError) as e:
                 self.mgr.log(f"worktrees in {ws.name} not checked: {e}")
                 continue
@@ -446,6 +560,14 @@ def _digest(request: dict[str, Any]) -> str:
     """What was asked, to recognise a repeat. The record's own fields will not
     do: the result replaces some of them (`new` becomes the worktree's name)."""
     return hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+
+
+def _reopened(name: str, s: dict[str, Any], r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "was": f"{name}/{s['terminal']}", "session": f"{name}/{r['terminal']}" if r.get("terminal") else None,
+        "agent": s["agent"], "title": s.get("title"), "cwd": s.get("cwd"), "conversation": s["conversation"],
+        "interrupted": s["state"] not in RESTING, "result": r["result"], "message": r.get("message"),
+    }
 
 
 def _public(rec: dict[str, Any]) -> dict[str, Any]:

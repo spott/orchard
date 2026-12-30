@@ -16,6 +16,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -97,7 +98,10 @@ def clip(text, n):
 def foreground_agent(term):
     """The agent whose program is in front right now, or None (a shell, or
     an agent that has quit back to one)."""
-    argv = (term.get("foreground") or {}).get("argv") or []
+    return agent_in((term.get("foreground") or {}).get("argv") or [])
+
+
+def agent_in(argv):
     for word in argv[:2]:  # `claude …`, or `node /…/codex …`
         name = os.path.basename(word)
         if name in AGENTS:
@@ -114,20 +118,36 @@ def config_dir():
     return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
 
 
+def claude_record(term):
+    """What Claude Code itself notes about the process in this terminal, or
+    {}. The notes outlive a rebase and process ids are used again, so the
+    start time must match as well."""
+    pid = (term.get("foreground") or {}).get("pid") or term.get("pid")
+    try:
+        with open(os.path.join(config_dir(), "sessions", f"{pid}.json")) as f:
+            rec = json.load(f)
+        if rec.get("procStart"):
+            with open(f"{PROC}/{pid}/stat") as f:
+                # Counted from behind the name, which may contain spaces.
+                if f.read().rpartition(")")[2].split()[19] != str(rec["procStart"]):
+                    return {}
+        return rec
+    except (OSError, ValueError, AttributeError, IndexError):
+        return {}
+
+
 def conversation(term):
     """Claude Code's id for the conversation in this terminal. `/clear` and
     `/resume` change it, so its own per-process record comes first and the id
     it was started with is only a fallback."""
-    pid = (term.get("foreground") or {}).get("pid") or term.get("pid")
-    try:
-        with open(os.path.join(config_dir(), "sessions", f"{pid}.json")) as f:
-            sid = json.load(f).get("sessionId")
-        if sid:
-            return sid
-    except (OSError, ValueError, AttributeError):
-        pass
+    sid = claude_record(term).get("sessionId")
+    if sid:
+        return sid
     argv = term.get("argv") or []
-    return argv[argv.index("--session-id") + 1] if "--session-id" in argv[:-1] else None
+    for flag in ("--session-id", "--resume"):
+        if flag in argv[:-1]:
+            return argv[argv.index(flag) + 1]
+    return None
 
 
 def prompt_text(entry):
@@ -208,9 +228,10 @@ def transcript(sid):
 # undocumented as Claude Code's, so the same rule holds: leave out, never fail.
 
 
-def codex_file(term):
-    """codex keeps the file of its current conversation open. Its automatic
-    reviewer and its subagents have files of their own, which are not it."""
+def codex_files(term):
+    """The conversations codex has open, the one used last first. After `/new`
+    or `/resume` the earlier one stays open too. Its automatic reviewer and
+    its subagents have files of their own, which are not it."""
     pid = (term.get("foreground") or {}).get("pid")
     found = set()
     for fd in glob.glob(f"{PROC}/{pid}/fd/*"):
@@ -222,8 +243,15 @@ def codex_file(term):
         if name.startswith("rollout-") and name.endswith(".jsonl"):
             head = first_line(path).get("payload")
             if isinstance(head, dict) and head.get("thread_source") in (None, "user"):
-                found.add(path)
-    return max(found, key=os.path.basename, default=None)  # the name starts with the time
+                try:
+                    found.add((os.stat(path).st_mtime, path))
+                except OSError:
+                    continue
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def codex_file(term):
+    return next(iter(codex_files(term)), None)
 
 
 def pi_file(term):
@@ -509,6 +537,21 @@ def argv_for(agent, cwd, prompt, sid):
     return ["pi", prompt]
 
 
+def open_terminal(name, cwd, labels, argv, keep=False):
+    shell = pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
+    return hc("run", "--json", "--bg", "--no-parent", *(["--keep"] if keep else []), "--name", name, "--cwd", cwd,
+              *(w for k, v in labels.items() for w in ("--label", f"{k}={v}")),
+              "--", shell, "-lic", 'exec "$@"', shell, *argv)
+
+
+def last_words(address):
+    try:
+        words = screen(address, 50).strip().splitlines()[-5:]
+    except Fail:
+        words = []
+    return " / ".join(w.strip() for w in words if w.strip()) or "no output"
+
+
 def wait_hc():
     for left in range(60, -1, -1):
         try:
@@ -543,12 +586,8 @@ def v_launch(a):
     names = {t.get("name") for t in hc("ls").get("terminals") or []}
     base = os.path.basename(cwd) if cwd.startswith(TREES) else a.get("name") or slug(a["prompt"])
     name = unused(re.sub(r"[^a-z0-9_-]", "-", base.lower())[:30], lambda n: n in names)
-    sid = str(uuid.uuid4())
-    shell = pwd.getpwuid(os.getuid()).pw_shell or "/bin/sh"
-    term = hc("run", "--json", "--bg", "--no-parent", "--name", name, "--cwd", cwd,
-              "--label", f"orchard.launch={a['id']}", "--label", f"orchard.by={a['by']}",
-              "--label", f"orchard.agent={agent}",
-              "--", shell, "-lic", 'exec "$@"', shell, *argv_for(agent, cwd, a["prompt"], sid))
+    labels = {"orchard.launch": a["id"], "orchard.by": a["by"], "orchard.agent": agent}
+    term = open_terminal(name, cwd, labels, argv_for(agent, cwd, a["prompt"], str(uuid.uuid4())))
     out.update({"terminal": term["address"], "cwd": cwd, **checkout(cwd)})
     out.pop("uncommitted_files", None)
     # An agent that cannot start is gone within moments; say so, with its last words.
@@ -558,12 +597,202 @@ def v_launch(a):
     except Fail:
         gone = True
     if gone:
-        try:
-            words = screen(term["address"], 50).strip().splitlines()[-5:]
-        except Fail:
-            words = []
-        raise Fail("agent_exited", f"{agent} ended at once: " + (" / ".join(w.strip() for w in words) or "no output"))
+        raise Fail("agent_exited", f"{agent} ended at once: {last_words(term['address'])}")
     return out
+
+
+# -- over a rebase --------------------------------------------------------------------
+#
+# A rebase replaces everything but ~/work, so every terminal ends. The
+# conversations are files under ~/work and survive. `sessions` says which are
+# open, the host keeps that, and `resume` opens them again afterwards.
+
+SHELLS = ("sh", "bash", "zsh", "fish", "nu")
+# What an agent was started with and should get again. Everything else on its
+# command line is its first prompt, or added anew by the wrapper in the image.
+OPTIONS = {
+    "claude": (("--permission-mode", "--model", "--effort"), ("--dangerously-skip-permissions",)),
+    "codex": (("-c", "--config", "-m", "--model", "-s", "--sandbox", "-a", "--ask-for-approval", "-p", "--profile", "--add-dir"),
+              ("--dangerously-bypass-approvals-and-sandbox", "--approve-for-me", "--search", "--oss")),
+}
+
+
+def options_of(agent, argv):
+    valued, flags = OPTIONS[agent]
+    out, words = [], iter(argv)
+    for word in words:
+        if word == "--":
+            break
+        if word in flags or (word.startswith("--") and word.partition("=")[0] in valued and "=" in word):
+            out.append(word)
+        elif word in valued:
+            value = next(words, None)
+            # The folder's trust is added again when it is opened.
+            if value is not None and not (word in ("-c", "--config") and value.startswith("projects=")):
+                out += [word, value]
+    return out
+
+
+def saved_file(agent, sid):
+    """The file a conversation is kept in, or None."""
+    if not re.fullmatch(r"[0-9A-Za-z-]+", sid or ""):
+        return None
+    if agent == "claude":
+        pattern = os.path.join(config_dir(), "projects", "*", f"{sid}.jsonl")
+    else:
+        pattern = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex"), "sessions", "*", "*", "*", f"rollout-*-{sid}.jsonl")
+    return next(iter(glob.glob(pattern)), None)
+
+
+def open_conversation(agent, term):
+    """(id, folder, note) of what is open in this terminal; id None if that
+    cannot be told for sure. Opening the wrong one is worse than none."""
+    cwd = term.get("cwd")
+    if agent == "claude":
+        rec = claude_record(term)
+        sid = rec.get("sessionId")
+        path = saved_file(agent, sid)
+        # Claude Code looks for a conversation in the folder it belongs to,
+        # which is not the terminal's if the session has moved since.
+        home = os.path.basename(os.path.dirname(path)) if path else None
+        for d in (cwd, (term.get("foreground") or {}).get("cwd"), rec.get("cwd")):
+            if d and re.sub(r"[^A-Za-z0-9]", "-", d) == home:
+                return sid, d, None
+        return sid, cwd, None
+    files = codex_files(term)
+    head = first_line(files[0]).get("payload") if files else None
+    note = "it had several conversations open; this is the one used last" if len(files) > 1 else None
+    return (head or {}).get("id"), cwd, note
+
+
+def listening():
+    """Ports that programs of this user listen on, agents' own aside."""
+    ports = {}
+    for table in ("tcp", "tcp6"):
+        try:
+            with open(f"{PROC}/net/{table}") as f:
+                rows = [ln.split() for ln in f.readlines()[1:]]
+        except OSError:
+            continue
+        ports.update({r[9]: int(r[1].rpartition(":")[2], 16) for r in rows if r[3] == "0A"})
+    out = {}
+    for fd in glob.glob(f"{PROC}/[0-9]*/fd/*"):
+        try:
+            port = ports.get(os.readlink(fd)[len("socket:["):-1])
+            if port is None:
+                continue
+            with open(os.path.join(os.path.dirname(os.path.dirname(fd)), "cmdline")) as f:
+                argv = f.read().split("\0")
+        except OSError:
+            continue
+        if not agent_in(argv) and os.path.basename(argv[0]) != "hc":
+            out[port] = clip(" ".join(argv), 80)
+    return [{"port": p, "command": c} for p, c in sorted(out.items())]
+
+
+def v_sessions(a):
+    sessions, others = [], []
+    # An image from before herdr-core has no terminals to lose.
+    for t in (hc("ls").get("terminals") or []) if shutil.which("hc") else []:
+        try:
+            term = hc("get", t["address"], "--json")
+        except Fail:
+            continue
+        if term.get("state") != "live":
+            continue
+        front = term.get("foreground") or {}
+        argv = front.get("argv") or term.get("argv") or []
+        agent = agent_in(argv)
+        if agent is None:
+            if os.path.basename(argv[0] if argv else "").lstrip("-") not in SHELLS or len(argv) > 2:
+                others.append({"terminal": term["address"], "command": clip(" ".join(argv), 80)})
+            continue
+        status = term.get("status") or {}
+        s = {"terminal": term["address"], "agent": agent, "state": status.get("state") or "unknown",
+             # codex shows a spinner in front of its title.
+             "title": re.sub(r"^[\u2800-\u28ff]\s*", "", term.get("title") or "") or None,
+             "name": term.get("name"), "cwd": term.get("cwd"), "conversation": None}
+        if agent == "pi":
+            s["why"] = "pi conversations are not reopened yet; `pi -r` in that folder lists them"
+        else:
+            sid, s["cwd"], note = open_conversation(agent, term)
+            if sid is None:
+                s["why"] = "could not tell which conversation it had open, if any"
+            elif not saved_file(agent, sid):
+                s["why"] = "nothing had been said in it yet"
+            else:
+                # heeler.session names a process, which will be another one.
+                labels = {k: v for k, v in (term.get("labels") or {}).items() if k != "heeler.session"}
+                if "heeler.launch-session" in labels:
+                    labels["heeler.launch-session"] = sid
+                s.update(conversation=sid, labels=labels, keep=bool(term.get("keep")), options=options_of(agent, argv), note=note)
+        sessions.append(s)
+    return {"sessions": sessions, "others": others, "ports": listening()}
+
+
+def now_open(term):
+    agent = foreground_agent(term)
+    if agent == "claude":
+        return conversation(term)
+    return open_conversation(agent, term)[0] if agent == "codex" else None
+
+
+def reopened(s, address):
+    """How the agent in `address` is doing: a result, or None for not yet."""
+    try:
+        term = hc("get", address, "--json")
+    except Fail:
+        term = {}
+    if term.get("state") != "live":
+        return {"result": "failed", "message": f"{s['agent']} ended at once: {last_words(address)}"}
+    status = term.get("status") or {}
+    if status.get("state") == "blocked":
+        return {"result": "asks", "message": f"it is asking something first: {status.get('msg') or status.get('kind') or 'look at it'}"}
+    if foreground_agent(term) and status.get("state") in ("idle", "done", "working") and now_open(term) == s["conversation"]:
+        return {"result": "open", "message": s.get("note")}
+    return None
+
+
+def v_resume(a):
+    """Open conversations again, each in its old folder, waiting for a prompt.
+    One that is open already is left alone, so this can be repeated."""
+    wait_hc()
+    terms = terminals()
+    have = {now_open(t): t["address"] for t in terms}
+    names = {t.get("name") for t in hc("ls").get("terminals") or []}
+    out = []
+    for s in a["sessions"]:
+        sid = s["conversation"]
+        r = {"conversation": sid}
+        out.append(r)
+        if sid in have:
+            r.update(result="already_open", terminal=have[sid], message=None)
+        elif not os.path.isdir(s["cwd"] or ""):
+            r.update(result="gone", message=f"its folder {s['cwd']} is gone")
+        elif not saved_file(s["agent"], sid):
+            r.update(result="gone", message="its conversation file is gone")
+        else:
+            if s["agent"] == "claude":
+                argv = ["claude", *s["options"], "--resume", sid]
+            else:
+                argv = ["codex", "resume", *s["options"], "-c", 'projects={%s={trust_level="trusted"}}' % json.dumps(s["cwd"]), sid]
+            name = unused(s.get("name") or s["agent"], lambda n: n in names)
+            try:
+                r["terminal"] = have[sid] = open_terminal(name, s["cwd"], s["labels"], argv, s.get("keep"))["address"]
+                names.add(name)
+            except Fail as e:
+                r.update(result="failed", message=str(e))
+    for left in range(a.get("settle", 30), -1, -1):
+        waiting = [(s, r) for s, r in zip(a["sessions"], out) if "result" not in r]
+        for s, r in waiting:
+            r.update(reopened(s, r["terminal"]) or {})
+        if not waiting:
+            break
+        time.sleep(1 if left else 0)
+    for r in out:
+        if "result" not in r:
+            r.update(result="unclear", message=f"it is running, but not ready yet; its screen says: {last_words(r['terminal'])}")
+    return {"sessions": out}
 
 
 # -- one-shot tasks -----------------------------------------------------------------
@@ -703,7 +932,7 @@ def processes_in():
 def v_cleanup(a):
     removed, kept = [], []
     # If hc cannot say what is running, nothing is removed.
-    in_use = processes_in() | {t.get("cwd") or "" for t in terminals()}
+    in_use = processes_in() | {t.get("cwd") or "" for t in terminals()} | set(a.get("keep") or [])
     for tree in sorted(glob.glob(os.path.join(TREES, "*", "*"))):
         label = os.path.relpath(tree, TREES)
         branch = git_out(tree, "rev-parse", "--abbrev-ref", "HEAD")
@@ -724,7 +953,8 @@ def v_cleanup(a):
 
 
 VERBS = {"snapshot": v_snapshot, "read": v_read, "send": v_send, "interrupt": v_interrupt,
-         "launch": v_launch, "task": v_task, "cancel": v_cancel, "cleanup": v_cleanup}
+         "launch": v_launch, "task": v_task, "cancel": v_cancel, "cleanup": v_cleanup,
+         "sessions": v_sessions, "resume": v_resume}
 
 
 def main(argv):
