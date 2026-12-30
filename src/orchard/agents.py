@@ -509,7 +509,7 @@ class Agents:
             if restore or not s["conversation"]:
                 report["sessions"].append(_reopened(name, s, {"result": "not_reopened", "message": why}))
         report["ended"] = [f"{name}/{o['terminal']} {o['command']}" for o in seen.get("others") or []]
-        report["ended"] += [f"port {p['port']} {p['command']}" for p in seen.get("ports") or []]
+        report["ended"] += [f"port {p['port'] or 'unknown'}: {p['command']}" for p in seen.get("ports") or []]
         if not restore and self._pending(name):
             try:
                 report["sessions"] = self.resume(name)["sessions"] + report["sessions"]
